@@ -15,12 +15,12 @@ module.exports = function withBackgroundService(config) {
     );
 
     if (existingService) {
-      existingService.$['android:foregroundServiceType'] = 'dataSync';
+      existingService.$['android:foregroundServiceType'] = 'connectedDevice';
     } else {
       mainApplication.service.push({
         $: {
           'android:name': serviceName,
-          'android:foregroundServiceType': 'dataSync',
+          'android:foregroundServiceType': 'connectedDevice',
         },
       });
     }

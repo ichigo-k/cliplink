@@ -383,6 +383,9 @@ export class SyncClient {
     }
     const sent = this.transmit(clip, false);
     this.events.onQueueChange(this.outbox.length);
+    // A copy is the moment a dead link matters, so do not wait for the timers.
+    // Not after an image: its upload would hold up the reply being waited for.
+    if (!sent || typeof data === 'string') this.wake();
     return sent;
   }
 

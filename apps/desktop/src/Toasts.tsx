@@ -27,22 +27,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { listen, emit } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow, currentMonitor, LogicalSize, LogicalPosition } from '@tauri-apps/api/window';
-import {
-  Bell,
-  CalendarDays,
-  Camera,
-  FileDown,
-  Hash,
-  Image as ImageIcon,
-  Link2,
-  Mail,
-  MessageCircle,
-  MessageSquare,
-  Phone,
-  Send,
-  X,
-  type LucideIcon,
-} from 'lucide-react';
+import { FileDown, Image as ImageIcon, Link2, X, type LucideIcon } from 'lucide-react';
+import { styleFor } from './notifApps';
 import {
   loadToastPrefs,
   type ToastPrefs,
@@ -61,12 +47,17 @@ type Toast = {
   /** data: URL of an image clip, shown instead of describing it in words. */
   thumbnail?: string;
   icon: LucideIcon;
-  /** Hex colour for the icon chip, so each source is recognisable at a glance. */
+  /** Colour of the icon disc, so each source is recognisable at a glance. */
   accent: string;
+  /** Icon colour on top of it. */
+  ink: string;
   /** Shown as a button under the text when the toast carries something actionable. */
   action?: { label: string; run: () => void };
-  /** Set while the card plays its exit animation, just before it is removed. */
-  leaving?: boolean;
+  /**
+   * `waiting` until the window around it is on screen, so the entrance is not
+   * spent while there is nothing to see; `leaving` while it slides out.
+   */
+  phase: 'waiting' | 'shown' | 'leaving';
 };
 
 /** Distance from the screen edge to the visible card, in logical pixels. */
@@ -87,59 +78,15 @@ const HARD_CAP = 24;
 const CARD_WIDTH = 360;
 /** Transparent room around the cards. Must match --toast-gutter in styles.css. */
 const GUTTER = 28;
-/** Must match the toast-out animation in styles.css. */
-const EXIT_MS = 160;
+/** Must match the `leaving` transition of .toast in styles.css. */
+const EXIT_MS = 280;
+/** How long the other cards take to move over when one comes or goes. */
+const SHIFT_MS = 340;
 
-const DEFAULT_ACCENT = '#6FE39A';
-const FILE_ACCENT = '#60A5FA';
-const LINK_ACCENT = '#C084FC';
-const IMAGE_ACCENT = '#F472B6';
-
-/**
- * Presentation rules for mirrored phone notifications.
- *
- * Without these every notification is the same grey row wearing the same bell,
- * and a message from a person reads exactly like a calendar reminder. Each
- * entry gives a source its own icon, colour and display name, so a card is
- * recognisable before any of its text has been read.
- *
- * Matched against the package name first because that is the stable half: the
- * display name changes with the phone's language, "WhatsApp Business" exists,
- * and OEM skins rename things.
- */
-type AppTemplate = { label: string; accent: string; icon: LucideIcon };
-
-const APP_TEMPLATES: [RegExp, AppTemplate][] = [
-  [/whatsapp/i, { label: 'WhatsApp', accent: '#25D366', icon: MessageCircle }],
-  [/telegram/i, { label: 'Telegram', accent: '#2AABEE', icon: Send }],
-  [/signal/i, { label: 'Signal', accent: '#3A76F0', icon: MessageCircle }],
-  [/slack/i, { label: 'Slack', accent: '#E01E5A', icon: Hash }],
-  [/discord/i, { label: 'Discord', accent: '#5865F2', icon: MessageCircle }],
-  [/instagram/i, { label: 'Instagram', accent: '#E1306C', icon: Camera }],
-  [/messenger|facebook\.orca/i, { label: 'Messenger', accent: '#0084FF', icon: MessageCircle }],
-  [/messaging|\bsms\b|\bmms\b/i, { label: 'Messages', accent: '#4ADE80', icon: MessageSquare }],
-  [/gmail|android\.gm$|outlook|\bmail\b/i, { label: 'Mail', accent: '#EA4335', icon: Mail }],
-  [/calendar/i, { label: 'Calendar', accent: '#F59E0B', icon: CalendarDays }],
-  [/dialer|incallui|\bphone\b/i, { label: 'Phone', accent: '#34D399', icon: Phone }],
-];
-
-function templateFor(n: PhoneNotification): AppTemplate {
-  const haystack = `${n.packageName ?? ''} ${n.appName ?? ''}`;
-  for (const [pattern, template] of APP_TEMPLATES) {
-    if (pattern.test(haystack)) return template;
-  }
-  return { label: n.appName || 'Phone', accent: DEFAULT_ACCENT, icon: Bell };
-}
-
-/**
- * A translucent wash of the accent, for the icon chip behind it.
- *
- * Appending an alpha pair to the hex rather than reaching for color-mix, which
- * would tie the look to a WebView2 build new enough to support it.
- */
-function tint(accent: string): string {
-  return `${accent}29`;
-}
+const DARK_INK = '#07201c';
+const FILE_ACCENT = '#7CB8FF';
+const LINK_ACCENT = '#D3A6FF';
+const IMAGE_ACCENT = '#FF9CCB';
 
 /** Hands a URL or file path to the OS. `open_path` covers both. */
 function openWithSystem(target: string): void {
@@ -167,20 +114,23 @@ export default function Toasts() {
   /** id to the timeout that unmounts it once the exit animation has played. */
   const removalTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const stackRef = useRef<HTMLDivElement>(null);
+  /** Where each card last sat, measured from the edge the stack hangs on. */
+  const offsets = useRef(new Map<string, number>());
+  const windowHeight = useRef(0);
 
   /** Starts the exit animation. Removal happens once it has played out. */
   const dismiss = useCallback((id: number) => {
     setToasts(prev =>
       // Already on the way out: a second click must not restart the exit.
-      prev.some(t => t.id === id && !t.leaving)
-        ? prev.map(t => (t.id === id ? { ...t, leaving: true } : t))
+      prev.some(t => t.id === id && t.phase !== 'leaving')
+        ? prev.map(t => (t.id === id ? { ...t, phase: 'leaving' as const } : t))
         : prev,
     );
   }, []);
 
-  const push = useCallback((toast: Omit<Toast, 'id'>) => {
+  const push = useCallback((toast: Omit<Toast, 'id' | 'phase'>) => {
     const id = nextId.current++;
-    setToasts(prev => [...prev, { ...toast, id }].slice(-HARD_CAP));
+    setToasts(prev => [...prev, { ...toast, id, phase: 'waiting' as const }].slice(-HARD_CAP));
   }, []);
 
   /* ── Auto-dismiss, reconciled against what is actually on screen ──
@@ -191,7 +141,7 @@ export default function Toasts() {
    * unrepresentable: no toast, no timer.
    */
   useEffect(() => {
-    const live = new Set(toasts.filter(t => !t.leaving).map(t => t.id));
+    const live = new Set(toasts.filter(t => t.phase === 'shown').map(t => t.id));
 
     for (const [id, timer] of dismissTimers.current) {
       if (paused || !live.has(id)) {
@@ -213,7 +163,7 @@ export default function Toasts() {
   /* ── Unmount a card once its exit animation has finished ── */
   useEffect(() => {
     for (const toast of toasts) {
-      if (!toast.leaving || removalTimers.current.has(toast.id)) continue;
+      if (toast.phase !== 'leaving' || removalTimers.current.has(toast.id)) continue;
       removalTimers.current.set(
         toast.id,
         setTimeout(() => {
@@ -237,11 +187,12 @@ export default function Toasts() {
     const stops = [
       listen<PhoneNotification>('phone_notification', e => {
         const n = e.payload;
-        const template = templateFor(n);
+        const template = styleFor(n);
         const sender = n.title?.trim();
         push({
           icon: template.icon,
           accent: template.accent,
+          ink: template.ink,
           // Lead with whoever sent it. The app name is useful context but it is
           // not the thing being read, so it drops to the meta line.
           title: sender || template.label,
@@ -254,7 +205,7 @@ export default function Toasts() {
         const f = e.payload;
         push({
           icon: FileDown,
-          accent: FILE_ACCENT,
+          accent: FILE_ACCENT, ink: DARK_INK,
           title: f.fileName,
           meta: formatBytes(f.size),
           body: 'Saved to your Downloads folder',
@@ -269,13 +220,13 @@ export default function Toasts() {
         const clip = e.payload;
         // Only surface clips that came from the phone; the PC's own copies are
         // not news to the person who just made them.
-        if (clip.origin === 'local') return;
+        if (clip.origin.startsWith('win-')) return;
 
         // An image is worth showing rather than describing.
         if (clip.imageDataUrl) {
           push({
             icon: ImageIcon,
-            accent: IMAGE_ACCENT,
+            accent: IMAGE_ACCENT, ink: DARK_INK,
             title: 'Image copied',
             meta: clip.deviceName || 'your phone',
             body: '',
@@ -288,7 +239,7 @@ export default function Toasts() {
         if (!url) return;
         push({
           icon: Link2,
-          accent: LINK_ACCENT,
+          accent: LINK_ACCENT, ink: DARK_INK,
           title: 'Link copied',
           meta: clip.deviceName || 'your phone',
           body: url,
@@ -303,49 +254,92 @@ export default function Toasts() {
     return () => { stops.forEach(s => s.then(f => f())); };
   }, [prefs.enabled, push]);
 
-  /* ── Size and place the window around whatever is currently showing ── */
+  /* ── Size and place the window, then let new cards in ──
+   *
+   * Leaving cards keep their room until they are gone, so the window only has
+   * to change size when the list itself does.
+   */
+  const ids = toasts.map(t => t.id).join();
   useLayoutEffect(() => {
     const win = getCurrentWindow();
-
-    if (toasts.length === 0) {
+    if (!ids) {
       void win.hide();
+      offsets.current.clear();
+      windowHeight.current = 0;
+      // The card under the pointer went without a mouseleave.
+      setPaused(false);
       return;
     }
 
-    let cancelled = false;
+    // Slide the cards already there to their new places. Measured from the
+    // anchored edge, which stays put on screen while the window resizes.
+    const stack = stackRef.current;
+    const moved = new Map<string, number>();
+    const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    for (const card of Array.from(stack?.querySelectorAll<HTMLElement>('.toast') ?? [])) {
+      const id = card.dataset.id ?? '';
+      const fromTop = prefs.position.startsWith('top');
+      const offset = fromTop
+        ? card.offsetTop - stack!.offsetTop
+        : card.offsetTop + card.offsetHeight - stack!.offsetTop - stack!.offsetHeight;
+      const before = offsets.current.get(id);
+      moved.set(id, offset);
+      if (before === undefined || before === offset || still) continue;
+      card.animate(
+        [{ transform: `translateY(${before - offset}px)` }, { transform: 'translateY(0)' }],
+        { duration: SHIFT_MS, easing: 'cubic-bezier(0.2, 0.9, 0.3, 1)', composite: 'add' },
+      );
+    }
+    offsets.current = moved;
 
+    let cancelled = false;
     void (async () => {
-      // scrollHeight rather than a bounding rect: cards are mid-animation here
-      // and a rect would measure them scaled.
-      const height = Math.ceil(stackRef.current?.scrollHeight ?? 0) + GUTTER * 2;
+      // offsetHeight ignores transforms, so cards part-way through sliding
+      // still measure at their real size.
+      const height = Math.ceil(stack?.offsetHeight ?? 0) + GUTTER * 2;
+      // Shrinking at once would cut off cards that are still sliding over.
+      if (height < windowHeight.current) {
+        await new Promise(done => setTimeout(done, SHIFT_MS));
+        if (cancelled) return;
+      }
+      windowHeight.current = height;
       const width = CARD_WIDTH + GUTTER * 2;
+      const monitor = await currentMonitor().catch(() => null);
       if (cancelled) return;
 
-      await win.setSize(new LogicalSize(width, height));
-
-      const monitor = await currentMonitor();
-      if (cancelled || !monitor) {
-        await win.show();
-        return;
+      const moves: Promise<void>[] = [win.setSize(new LogicalSize(width, height))];
+      if (monitor) {
+        const scale = monitor.scaleFactor || 1;
+        // Monitor geometry is physical; everything else here is logical.
+        const { x, y } = place(prefs.position, {
+          screenW: monitor.size.width / scale,
+          screenH: monitor.size.height / scale,
+          originX: monitor.position.x / scale,
+          originY: monitor.position.y / scale,
+          width,
+          height,
+        });
+        moves.push(win.setPosition(new LogicalPosition(Math.round(x), Math.round(y))));
       }
+      // Together, so there is no frame at the new size in the old place.
+      await Promise.allSettled(moves);
+      if (cancelled) return;
+      await win.show().catch(() => { });
+      if (cancelled) return;
 
-      const scale = monitor.scaleFactor || 1;
-      // Monitor geometry is physical; everything else here is logical.
-      const screenW = monitor.size.width / scale;
-      const screenH = monitor.size.height / scale;
-      const originX = monitor.position.x / scale;
-      const originY = monitor.position.y / scale;
-
-      const { x, y } = place(prefs.position, {
-        screenW, screenH, originX, originY, width, height,
-      });
-
-      await win.setPosition(new LogicalPosition(Math.round(x), Math.round(y)));
-      if (!cancelled) await win.show();
+      // A hidden window paints nothing, so give it one frame with the cards
+      // still off to the side. The timeout covers a window that stays covered.
+      const enter = () => setToasts(prev => prev.map(t => (
+        t.phase === 'waiting' ? { ...t, phase: 'shown' as const } : t
+      )));
+      let entered = false;
+      const once = () => { if (!entered && !cancelled) { entered = true; enter(); } };
+      requestAnimationFrame(() => requestAnimationFrame(once));
+      setTimeout(once, 120);
     })();
 
     return () => { cancelled = true; };
-  }, [toasts, prefs.position]);
+  }, [ids, prefs.position]);
 
   /* ── Drop pending timers if the window is torn down ── */
   useEffect(() => {
@@ -381,24 +375,24 @@ export default function Toasts() {
           return (
             <div
               key={toast.id}
-              className={`toast${toast.leaving ? ' toast--leaving' : ''}`}
+              className="toast"
+              data-id={toast.id}
+              data-phase={toast.phase}
               style={{
                 '--toast-accent': toast.accent,
-                '--toast-accent-soft': tint(toast.accent),
+                '--toast-ink': toast.ink,
+                '--toast-life': `${prefs.durationMs}ms`,
               } as React.CSSProperties}
               onMouseEnter={() => setPaused(true)}
               onMouseLeave={() => setPaused(false)}
             >
               <span className="toast__icon" aria-hidden="true">
-                <Icon size={15} strokeWidth={2.25} />
+                <Icon size={20} strokeWidth={2} />
               </span>
 
               <div className="toast__main">
-                <div className="toast__head">
-                  <span className="toast__title">{toast.title}</span>
-                  {toast.meta && <span className="toast__meta">{toast.meta}</span>}
-                </div>
-
+                {toast.meta && <div className="toast__meta">{toast.meta}</div>}
+                <div className="toast__title">{toast.title}</div>
                 {toast.body && <div className="toast__text">{toast.body}</div>}
 
                 {toast.thumbnail && (
@@ -406,14 +400,12 @@ export default function Toasts() {
                 )}
 
                 {toast.action && (
-                  <div className="toast__actions">
-                    <button
-                      className="toast__action"
-                      onClick={() => { toast.action!.run(); dismiss(toast.id); }}
-                    >
-                      {toast.action.label}
-                    </button>
-                  </div>
+                  <button
+                    className="toast__action"
+                    onClick={() => { toast.action!.run(); dismiss(toast.id); }}
+                  >
+                    {toast.action.label}
+                  </button>
                 )}
               </div>
 
@@ -422,8 +414,11 @@ export default function Toasts() {
                 onClick={() => dismiss(toast.id)}
                 aria-label="Dismiss"
               >
-                <X size={12} strokeWidth={2.5} />
+                <X size={15} />
               </button>
+
+              {/* Time left. Restarts with the countdown after a hover. */}
+              <span key={String(paused)} className="toast__life" data-paused={paused} />
             </div>
           );
         })}

@@ -2,9 +2,8 @@
  * JS bridge to the native ClipboardModule / ClipboardAccessibilityService.
  *
  * The accessibility service fires "onClipboardChanged" whenever the user copies
- * text, and "onClipboardImageChanged" when they take a screenshot or copy an
- * image. App.tsx subscribes to both and sends them to the PC, giving true
- * zero-tap auto-sync.
+ * text in any app, and "onClipboardImageChanged" when they copy an image.
+ * App.tsx subscribes to both and sends them to the PC.
  *
  * We also expose helpers to check whether the service is enabled and to open
  * the system Accessibility Settings screen so the user can enable it.
@@ -32,6 +31,19 @@ export async function isAccessibilityServiceEnabled(): Promise<boolean> {
  */
 export function openAccessibilitySettings(): void {
     ClipboardModule?.openAccessibilitySettings?.();
+}
+
+/** True if Android will not stop the app for saving battery. */
+export async function isBatteryUnrestricted(): Promise<boolean> {
+    try {
+        return await ClipboardModule?.isBatteryUnrestricted?.() ?? true;
+    } catch {
+        return true;
+    }
+}
+
+export function requestBatteryUnrestricted(): void {
+    ClipboardModule?.requestBatteryUnrestricted?.();
 }
 
 /**

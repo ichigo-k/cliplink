@@ -1509,104 +1509,92 @@ main {
 .toast-root[data-position^="bottom"] .toast-stack { flex-direction: column; }
 
 .toast {
-  /* Overridden per card from Toasts.tsx; this is the fallback. */
-  --toast-accent: var(--accent);
-  --toast-accent-soft: rgba(217, 232, 225, 0.16);
+  /* Off to the side it came from; the centre positions rise or drop instead. */
+  --toast-away: translateX(calc(100% + var(--toast-gutter)));
 
   pointer-events: auto;
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 11px;
-  padding: 13px 14px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border-top);
-  /* Opaque on purpose. The window behind this card is genuinely transparent,
-     so backdrop-filter had nothing to sample: the blur that used to sit here
-     resolved against an empty backdrop and painted a dark slab rather than
-     glass, which is what made the toasts look like they had an overlay. */
+  gap: 14px;
+  padding: 16px;
+  border-radius: 20px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  /* Opaque: the window behind is transparent, so a blur has nothing to blur. */
   background: #1b1c1c;
-  box-shadow:
-    0 6px 22px rgba(0, 0, 0, 0.5),
-    0 1px 3px rgba(0, 0, 0, 0.35);
-  animation: toast-in 200ms var(--ease) both;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  transition:
+    transform 460ms cubic-bezier(0.2, 1.15, 0.35, 1),
+    opacity 220ms var(--ease-out);
 }
 
-.toast--leaving {
-  animation: toast-out 160ms var(--ease-out) both;
+.toast-root[data-position$="left"] .toast {
+  --toast-away: translateX(calc(-100% - var(--toast-gutter)));
+}
+
+.toast-root[data-position="top-center"] .toast { --toast-away: translateY(-60%); }
+.toast-root[data-position="bottom-center"] .toast { --toast-away: translateY(60%); }
+
+.toast[data-phase="waiting"],
+.toast[data-phase="leaving"] {
+  transform: var(--toast-away);
+  opacity: 0;
+}
+
+/* EXIT_MS in Toasts.tsx matches this. */
+.toast[data-phase="leaving"] {
   pointer-events: none;
-}
-
-@keyframes toast-in {
-  from { opacity: 0; transform: translateY(8px) scale(0.97); }
-  to   { opacity: 1; transform: none; }
-}
-
-/* Scale rather than slide, so the exit reads the same from all six anchors. */
-@keyframes toast-out {
-  from { opacity: 1; transform: none; }
-  to   { opacity: 0; transform: scale(0.96); }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  /* Not `none`: the exit still has to finish for the card to be unmounted. */
-  .toast,
-  .toast--leaving { animation-duration: 1ms; }
+  transition:
+    transform 280ms cubic-bezier(0.5, 0, 0.85, 0.3),
+    opacity 280ms var(--ease-out);
 }
 
 .toast__icon {
-  flex-shrink: 0;
+  flex: none;
   display: grid;
   place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
-  color: var(--toast-accent);
-  background: var(--toast-accent-soft);
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--toast-ink);
+  background: var(--toast-accent);
+}
+
+/* The icon lands just after the card does. */
+.toast[data-phase="shown"] .toast__icon {
+  animation: toast-pop 420ms 140ms cubic-bezier(0.2, 1.5, 0.4, 1) backwards;
+}
+
+@keyframes toast-pop {
+  from { transform: scale(0.5); }
 }
 
 .toast__main {
   flex: 1;
   min-width: 0;
   /* Keeps the text clear of the close button in the corner. */
-  padding-right: 18px;
+  padding-right: 22px;
 }
 
-/* Headline and its small print share a line, with the headline taking whatever
-   room is left after the app name rather than the two competing for it. */
-.toast__head {
-  display: flex;
-  align-items: baseline;
-  gap: 7px;
-  margin-bottom: 3px;
+.toast__meta {
+  font-size: 12.5px;
+  color: var(--text-2);
 }
 
 .toast__title {
-  font-family: var(--font-display);
-  font-size: 12.5px;
+  font-size: 15.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text);
-  /* A long sender name should not shove the app label off the card. */
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.toast__meta {
-  flex-shrink: 0;
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
-  color: var(--toast-accent);
-  opacity: 0.85;
-  white-space: nowrap;
-}
-
 .toast__text {
-  font-size: 12px;
+  margin-top: 3px;
+  font-size: 13.5px;
   color: var(--text-2);
   line-height: 1.45;
   /* Long links must not stretch the window past its fixed width. */
@@ -1617,19 +1605,67 @@ main {
   overflow: hidden;
 }
 
-/* Fixed height on purpose. The window is measured in a layout effect the
-   moment the card renders, which is before a data: URL has decoded, so an
-   auto-height image would be measured at zero and leave the window too short
-   for its own contents. */
+/* Fixed height on purpose: the window is measured before the image has
+   decoded, when an automatic height would still be zero. */
 .toast__thumb {
   display: block;
   width: 100%;
-  height: 110px;
-  margin-top: 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
+  height: 130px;
+  margin-top: 10px;
+  border-radius: 12px;
   object-fit: cover;
   background: var(--surface-input);
+}
+
+.toast__action {
+  min-height: 34px;
+  margin-top: 12px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  transition: background 120ms ease, transform 120ms ease;
+}
+
+.toast__action:hover { background: #eef7f2; }
+.toast__action:active { transform: scale(0.96); }
+
+.toast__close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--text-3);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.toast__close:hover {
+  background: var(--surface-pill);
+  color: var(--text);
+}
+
+/* Time left before the card goes. */
+.toast__life {
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  background: var(--toast-accent);
+  transform-origin: left;
+}
+
+.toast[data-phase="shown"] .toast__life[data-paused="false"] {
+  animation: toast-life var(--toast-life) linear forwards;
+}
+
+@keyframes toast-life {
+  to { transform: scaleX(0); }
 }
 
 /* Says what the MAX_VISIBLE cap is holding back, rather than dropping it
@@ -1637,69 +1673,15 @@ main {
 .toast__overflow {
   pointer-events: auto;
   align-self: center;
-  padding: 4px 13px;
+  padding: 6px 16px;
   border-radius: 999px;
-  border: 1px solid var(--border-top);
+  border: 1px solid var(--border);
   background: #1b1c1c;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text-2);
   white-space: nowrap;
-  animation: toast-in 200ms var(--ease) both;
-}
-
-/* Buttons sit under the message rather than beside it. Sharing the row meant
-   the text was squeezed into whatever the longest label left behind. */
-.toast__actions {
-  display: flex;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.toast__action {
-  padding: 6px 12px;
-  border-radius: 7px;
-  border: 1px solid transparent;
-  background: var(--toast-accent-soft);
-  color: var(--toast-accent);
-  font-family: var(--font-sans);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 120ms ease, border-color 120ms ease;
-}
-
-.toast__action:hover {
-  border-color: var(--toast-accent);
-}
-
-.toast__close {
-  position: absolute;
-  top: 9px;
-  right: 9px;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-3);
-  cursor: pointer;
-  opacity: 0.55;
-  transition: background 120ms ease, color 120ms ease, opacity 120ms ease;
-}
-
-.toast:hover .toast__close {
-  opacity: 1;
-}
-
-.toast__close:hover {
-  background: var(--surface-card-hv);
-  color: var(--text);
+  animation: rise 240ms var(--ease) both;
 }
 
 /* ─── Toast preferences (settings pane) ─────────────────────────────────── */
@@ -1807,12 +1789,6 @@ main {
   min-width: 0;
   display: grid;
   gap: 2px;
-}
-
-.notif-app,
-.notif-time {
-  font-size: 12px;
-  color: var(--text-3);
 }
 
 .notif-title {
@@ -2203,4 +2179,80 @@ kbd + kbd {
 .flyout-list .clip-origin-tag {
   padding: 0;
   background: none;
+}
+
+/* ============================================================= MOTION */
+
+/* Notifications: new ones open up from the top, dismissed ones close. */
+.notif-list {
+  display: grid;
+}
+
+.notif-list > .notif-row {
+  align-items: center;
+  overflow: hidden;
+  animation: notif-in 380ms var(--ease) backwards;
+}
+
+.notif-list > .notif-row.leaving {
+  animation: notif-out 240ms var(--ease-out) both;
+  pointer-events: none;
+}
+
+@keyframes notif-in {
+  from { opacity: 0; transform: translateX(-16px); max-height: 0; padding-block: 0; }
+  to { max-height: 260px; }
+}
+
+@keyframes notif-out {
+  from { max-height: 120px; }
+  to { opacity: 0; transform: translateX(32px); max-height: 0; padding-block: 0; }
+}
+
+.notif-row .disc {
+  background: var(--app-accent);
+  color: var(--app-ink);
+}
+
+.notif-top {
+  display: flex;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+
+.notif-top span:first-child {
+  color: var(--text-2);
+}
+
+.notif-top span + span {
+  color: var(--text-3);
+}
+
+.notif-row:hover {
+  background: var(--surface-card-hv);
+}
+
+.rows-list > .row {
+  animation: rise 0.3s var(--ease) both;
+}
+
+.rows-list > .row:nth-child(2) { animation-delay: 30ms; }
+.rows-list > .row:nth-child(3) { animation-delay: 60ms; }
+.rows-list > .row:nth-child(4) { animation-delay: 90ms; }
+.rows-list > .row:nth-child(n + 5) { animation-delay: 120ms; }
+
+.btn,
+.icon-btn,
+.seg-item,
+.rail-nav button,
+.rail-status {
+  transition: background 0.18s var(--ease), color 0.18s var(--ease), border-color 0.18s var(--ease), transform 0.18s var(--ease);
+}
+
+.btn:active,
+.icon-btn:active,
+.seg-item:active,
+.rail-status:active {
+  transform: scale(0.96);
 }

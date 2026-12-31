@@ -104,7 +104,8 @@ export function SettingsScreen({
         <Text style={S.sectionLabel}>Send from any app</Text>
         <View style={S.card}>
           <Text style={S.body}>
-            Select text in any app, then choose Send to PC from the menu that pops up.
+            With ClipLink turned on under Accessibility, what you copy is sent for you. You can
+            also select text in any app, then choose Send to PC from the menu that pops up.
             It may be behind the three dots.
           </Text>
           <Text style={S.body}>

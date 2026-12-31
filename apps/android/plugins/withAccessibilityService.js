@@ -12,10 +12,10 @@ const { withAndroidManifest, withStringsXml, AndroidConfig } = require('@expo/co
 
 const DESCRIPTION_KEY = 'accessibility_service_description';
 const DESCRIPTION =
-    'ClipLink uses this service to detect when you copy text, so it can automatically ' +
-    'sync your clipboard to your paired PC over your local Wi-Fi network. ClipLink never ' +
-    'reads passwords, never uploads data to the internet, and never accesses any ' +
-    'on-screen content — only clipboard text.';
+    'Lets ClipLink send what you copy in any app to your paired PC. It checks the label of ' +
+    'buttons you tap, and "copied" messages, to notice a copy, then reads the clipboard. ' +
+    'It cannot look through the rest of your screen, skips copies marked as sensitive, and ' +
+    'sends only to your PC, encrypted, over your own network.';
 
 /** Writes the description string the manifest entry references. */
 function withAccessibilityStrings(config) {

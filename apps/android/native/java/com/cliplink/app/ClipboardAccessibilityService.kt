@@ -4,8 +4,16 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.PixelFormat
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactApplicationContext
@@ -13,63 +21,136 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 import java.io.File
 
 /**
- * Accessibility service that monitors clipboard changes and forwards them to
- * the JS bundle so ClipLink can sync to the PC automatically.
+ * Notices when the user copies something in any app and hands it to JS, which
+ * sends it to the PC.
  *
- * WHY THIS WORKS:
- * Android 10+ blocks clipboard reads from background apps. However an
- * AccessibilityService runs in a privileged context that is exempt from this
- * restriction, so a plain ClipboardManager.OnPrimaryClipChangedListener
- * registered here keeps firing while ClipLink is in the background.
+ * WHY IT WORKS THIS WAY:
+ * Since Android 10 only the app with input focus may read the clipboard, and
+ * clipboard listeners are not called for anyone else. An accessibility service
+ * is not exempt. What it can do is see that "Copy" was tapped, and then own a
+ * window that holds focus for the instant the read takes.
  *
- * There is no clipboard accessibility event type in the framework, so we
- * subscribe to no events at all. See onServiceConnected.
+ * So there are two halves: spot a copy (onAccessibilityEvent), then read it
+ * from behind an invisible one-pixel window (readWithFocus).
  *
  * Two events reach JS:
  *   onClipboardChanged       the clip text
- *   onClipboardImageChanged  { path, mime, size } for a screenshot or copied
- *                            image, the bytes already copied into our cache
+ *   onClipboardImageChanged  { path, mime, size } for a copied image, the
+ *                            bytes already copied into our cache
  *
- * App.tsx picks either up and sends it, the same path the manual button takes.
- *
- * NOTE: We never store or log clipboard text. Image bytes land in cacheDir
- * only long enough for JS to read and send them, and JS deletes them after.
+ * NOTE: Button labels are compared with the word for "copy" and dropped. Clips
+ * an app marks as sensitive, as password managers do, are never read further.
  */
 class ClipboardAccessibilityService : AccessibilityService() {
 
+    private val handler = Handler(Looper.getMainLooper())
+    private val read = Runnable { readWithFocus() }
     private var clipboardManager: ClipboardManager? = null
     private var clipListener: ClipboardManager.OnPrimaryClipChangedListener? = null
+    private var focusWindow: View? = null
+    private var lastReadAt = 0L
+    private var copyWords: List<String> = emptyList()
 
     override fun onServiceConnected() {
-        // We subscribe to NO accessibility events. There is no clipboard event
-        // type in the framework, so listening for any of them would only hand us
-        // screen content we have no use for.
-        //
-        // The service exists purely so ClipboardManager works: since Android 10
-        // only the default IME or a running accessibility service may read the
-        // clipboard in the background, and being bound is what grants that.
         serviceInfo = serviceInfo?.also { info ->
-            info.eventTypes = 0
+            info.eventTypes = AccessibilityEvent.TYPE_VIEW_CLICKED or
+                AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED or
+                AccessibilityEvent.TYPE_ANNOUNCEMENT
             info.feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
-            info.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS.inv() and
-                    info.flags // ensure we don't accidentally request window content
-            info.notificationTimeout = 100
+            info.notificationTimeout = 0
         }
 
-        // This listener is the actual clipboard mechanism.
-        clipboardManager =
-            getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-            emitClipboardChange()
-        }
+        // The phone's own words, so this is not limited to English.
+        copyWords = (listOf(android.R.string.copy, android.R.string.cut, android.R.string.copyUrl)
+            .map { getString(it) } + listOf("copy", "copied", "cut"))
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        // Enough by itself before Android 10, and while ClipLink has focus.
+        clipListener = ClipboardManager.OnPrimaryClipChangedListener { emitClipboardChange() }
         clipboardManager?.addPrimaryClipChangedListener(clipListener!!)
 
         instance = this
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        // Required override. eventTypes is 0, so nothing is delivered here and
-        // we deliberately inspect nothing.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (event.packageName == packageName) return
+
+        val tapped = event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+        // This event type also carries real notifications; only toasts matter.
+        if (event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+            event.className?.contains("Toast") != true
+        ) return
+        // The "Copied" message that follows a tap already dealt with.
+        if (!tapped && SystemClock.uptimeMillis() - lastReadAt < REPEAT_WINDOW_MS) return
+
+        val labels = event.text.orEmpty() + listOfNotNull(event.contentDescription)
+        if (labels.none(::meansCopy)) return
+
+        // The source app writes the clipboard after the tap, not during it.
+        handler.removeCallbacks(read)
+        handler.postDelayed(read, SETTLE_MS)
+    }
+
+    private fun meansCopy(label: CharSequence?): Boolean {
+        if (label == null || label.length > MAX_LABEL_LENGTH) return false
+        val text = label.toString().trim().lowercase()
+        return copyWords.any { word ->
+            // Short words like "cut" turn up inside others, so match them whole.
+            if (word.length <= 3 && word.all { it in 'a'..'z' }) text == word else word in text
+        }
+    }
+
+    /**
+     * Reads the clipboard from a window that briefly holds focus. It is one
+     * transparent pixel, takes no touches, and leaves the keyboard alone.
+     */
+    private fun readWithFocus() {
+        if (focusWindow != null) return
+        val windows = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+
+        val view = object : View(this) {
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (!hasWindowFocus || focusWindow !== this) return
+                emitClipboardChange()
+                lastReadAt = SystemClock.uptimeMillis()
+                // Not from inside its own callback.
+                handler.post { closeFocusWindow() }
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+
+        focusWindow = view
+        try {
+            windows.addView(view, params)
+        } catch (_: Exception) {
+            focusWindow = null
+            return
+        }
+        // If focus never comes, do not keep it from the app being used.
+        handler.postDelayed({ if (focusWindow === view) closeFocusWindow() }, FOCUS_TIMEOUT_MS)
+    }
+
+    private fun closeFocusWindow() {
+        val view = focusWindow ?: return
+        focusWindow = null
+        try {
+            (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeViewImmediate(view)
+        } catch (_: Exception) {
+            // Already gone.
+        }
     }
 
     override fun onInterrupt() {
@@ -77,6 +158,8 @@ class ClipboardAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        closeFocusWindow()
         clipListener?.let { clipboardManager?.removePrimaryClipChangedListener(it) }
         clipboardManager = null
         clipListener = null
@@ -91,6 +174,7 @@ class ClipboardAccessibilityService : AccessibilityService() {
             null
         } ?: return
         if (clip.itemCount == 0) return
+        if (clip.description?.extras?.getBoolean(SENSITIVE_FLAG) == true) return
 
         val item = try {
             clip.getItemAt(0)
@@ -208,6 +292,15 @@ class ClipboardAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        /** ClipDescription.EXTRA_IS_SENSITIVE, which needs API 33 to name. */
+        private const val SENSITIVE_FLAG = "android.content.extra.IS_SENSITIVE"
+
+        /** Longer than any button; anything more is content, not a label. */
+        private const val MAX_LABEL_LENGTH = 40
+        private const val SETTLE_MS = 300L
+        private const val REPEAT_WINDOW_MS = 1500L
+        private const val FOCUS_TIMEOUT_MS = 1000L
+
         /** Held so the native module can check service state without a Context lookup. */
         @Volatile
         var instance: ClipboardAccessibilityService? = null

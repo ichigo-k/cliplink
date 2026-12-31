@@ -2,7 +2,7 @@
 import React, { useState } from 'react';
 import { Image, Pressable, StyleSheet, View } from 'react-native';
 import { C } from './theme';
-import { Icon, Text, type IconName } from './ui';
+import { Enter, Icon, Text, type IconName } from './ui';
 
 export type ActivityItem = {
   id: string;
@@ -42,8 +42,8 @@ export function ActivityList({
         const usable = !item.fileName || !!item.filePath;
         const copied = copiedId === item.id;
         return (
+          <Enter key={item.id}>
           <Pressable
-            key={item.id}
             style={({ pressed }) => [S.row, pressed && S.pressed]}
             onPress={() => press(item)}
             disabled={!usable}
@@ -71,6 +71,7 @@ export function ActivityList({
               )}
             </View>
           </Pressable>
+          </Enter>
         );
       })}
     </View>

@@ -5,7 +5,8 @@
  * losing focus — the WebSocket dies, no messages land, and clips pushed
  * from the PC don't reach the phone's clipboard until you re-open the
  * app. `react-native-background-actions` starts an Android foreground
- * service (dataSync type, with a persistent notification), which lets
+ * service (connectedDevice type, with a persistent notification; dataSync
+ * would be stopped by Android 15 after six hours a day), which lets
  * our existing SyncClient keep running in the same JS context.
  *
  * The task itself is a no-op infinite wait; the *service* is what
@@ -37,9 +38,9 @@ const BASE_OPTIONS = {
   taskTitle: 'ClipLink',
   taskDesc: 'Waiting to connect…',
   taskIcon: { name: 'ic_launcher', type: 'mipmap' },
-  color: '#22C55E',
+  color: '#46C3C0',
   linkingURI: 'cliplink://',
-  foregroundServiceType: ['dataSync'] as Array<'dataSync'>,
+  foregroundServiceType: ['connectedDevice'] as Array<'connectedDevice'>,
   parameters: {},
 };
 

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { styleFor } from './notifApps';
 import {
   ArrowLeft,
   Bell,
@@ -86,6 +87,40 @@ function prettyKeys(hotkey: string): string[] {
   );
 }
 
+/** Matches `notif-out` in styles.css. */
+const NOTIF_EXIT_MS = 240;
+
+function NotificationRow({ n, leaving, onDismiss }: {
+  n: PhoneNotification; leaving: boolean; onDismiss: () => void;
+}) {
+  const app = styleFor(n);
+  const Icon = app.icon;
+  return (
+    <li
+      className={`notif-row${leaving ? ' leaving' : ''}`}
+      style={{ '--app-accent': app.accent, '--app-ink': app.ink } as React.CSSProperties}
+    >
+      <span className="disc" aria-hidden="true"><Icon size={19} /></span>
+      <div className="notif-body">
+        <div className="notif-top">
+          <span>{n.appName || app.label}</span>
+          <span>{timeAgo(Math.floor(n.postedAt / 1000))}</span>
+        </div>
+        <span className="notif-title">{n.title}</span>
+        {n.text && <span className="notif-text">{n.text}</span>}
+      </div>
+      <button
+        className="icon-btn"
+        title="Dismiss on phone"
+        onClick={onDismiss}
+        aria-label="Dismiss notification on phone"
+      >
+        <X size={15} />
+      </button>
+    </li>
+  );
+}
+
 export default function App() {
   const [pairing, setPairing] = useState(placeholder);
   const [tab, setTab] = useState<(typeof TABS)[number]['id']>('clipboard');
@@ -102,6 +137,7 @@ export default function App() {
   const [renameValue, setRenameValue] = useState('');
   const [confirmUnpair, setConfirmUnpair] = useState<string | null>(null);
   const [notifications, setNotifications] = useState<PhoneNotification[]>([]);
+  const [leavingKeys, setLeavingKeys] = useState<ReadonlySet<string>>(new Set());
   const [sync, setSync] = useState<SyncStatus>({ online: [], pending: [] });
   const [tooLarge, setTooLarge] = useState<Set<string>>(new Set());
   const [dropping, setDropping] = useState(false);
@@ -316,8 +352,21 @@ export default function App() {
   async function dismissPhoneNotification(key: string) {
     try {
       await invoke('dismiss_phone_notification', { key });
-      setNotifications(prev => prev.filter(n => n.key !== key));
+      removeNotifications([key]);
     } catch { /* silently ignore */ }
+  }
+
+  /** Lets the rows close before they go. */
+  function removeNotifications(keys: string[]) {
+    setLeavingKeys(prev => new Set([...prev, ...keys]));
+    setTimeout(() => {
+      setNotifications(prev => prev.filter(n => !keys.includes(n.key)));
+      setLeavingKeys(prev => new Set([...prev].filter(k => !keys.includes(k))));
+    }, NOTIF_EXIT_MS);
+  }
+
+  function clearNotifications() {
+    removeNotifications(notifications.map(n => n.key));
   }
 
   async function doUnpairDevice(deviceId: string) {
@@ -595,7 +644,7 @@ export default function App() {
                   <p>Mirrored from your phone in real time.</p>
                 </div>
                 {notifications.length > 0 && (
-                  <button className="btn" onClick={() => setNotifications([])}>
+                  <button className="btn" onClick={clearNotifications}>
                     <Trash2 size={13} /> Clear all
                   </button>
                 )}
@@ -608,23 +657,12 @@ export default function App() {
               ) : (
                 <ul className="clips notif-list">
                   {notifications.map(n => (
-                    <li key={n.key} className="notif-row">
-                      <span className="disc" aria-hidden="true"><Bell size={18} /></span>
-                      <div className="notif-body">
-                        <span className="notif-app">{n.appName}</span>
-                        <span className="notif-title">{n.title}</span>
-                        {n.text && <span className="notif-text">{n.text}</span>}
-                        <span className="notif-time">{timeAgo(Math.floor(n.postedAt / 1000))}</span>
-                      </div>
-                      <button
-                        className="icon-btn"
-                        title="Dismiss on phone"
-                        onClick={() => dismissPhoneNotification(n.key)}
-                        aria-label="Dismiss notification on phone"
-                      >
-                        <X size={13} />
-                      </button>
-                    </li>
+                    <NotificationRow
+                      key={n.key}
+                      n={n}
+                      leaving={leavingKeys.has(n.key)}
+                      onDismiss={() => dismissPhoneNotification(n.key)}
+                    />
                   ))}
                 </ul>
               )}

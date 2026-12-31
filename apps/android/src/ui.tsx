@@ -1,7 +1,7 @@
 /** Building blocks shared by every screen. */
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
-  ActivityIndicator, Image, Pressable, StyleSheet, Text as RNText, View,
+  ActivityIndicator, Animated, Easing, Image, Pressable, StyleSheet, Text as RNText, View,
   type ImageSourcePropType, type StyleProp, type TextProps, type ViewStyle,
 } from 'react-native';
 import { C, IDLE_GRADIENT, LIVE_GRADIENT } from './theme';
@@ -36,6 +36,20 @@ export function Icon({ name, size = 20, color = C.text }: { name: IconName; size
 /** Text in the app's typeface, which React Native has no global setting for. */
 export function Text({ style, ...props }: TextProps) {
   return <RNText {...props} style={[U.font, style]} />;
+}
+
+/** Fades its content in while it settles from `from` pixels away. */
+export function Enter({ from = 14, style, children }: {
+  from?: number; style?: StyleProp<ViewStyle>; children: React.ReactNode;
+}) {
+  const t = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    Animated.timing(t, {
+      toValue: 1, duration: 260, easing: Easing.out(Easing.cubic), useNativeDriver: true,
+    }).start();
+  }, [t]);
+  const translateY = t.interpolate({ inputRange: [0, 1], outputRange: [from, 0] });
+  return <Animated.View style={[style, { opacity: t, transform: [{ translateY }] }]}>{children}</Animated.View>;
 }
 
 export function SectionHead({ title, action, onAction }: {
@@ -152,7 +166,7 @@ const U = StyleSheet.create({
     alignItems: 'center', justifyContent: 'center',
   },
   roundLabel: { fontSize: 13, fontWeight: '500' },
-  pressed: { backgroundColor: C.mintPressed },
+  pressed: { backgroundColor: C.mintPressed, transform: [{ scale: 0.95 }] },
   dim: { opacity: 0.6 },
 
   button: {

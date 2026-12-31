@@ -34,6 +34,8 @@ import {
 import {
   isAccessibilityServiceEnabled,
   openAccessibilitySettings,
+  isBatteryUnrestricted,
+  requestBatteryUnrestricted,
   onClipboardChanged,
   onClipboardImageChanged,
 } from './src/clipboardService';
@@ -54,7 +56,7 @@ import { SettingsScreen } from './src/SettingsScreen';
 import { useUpdater, type Updater } from './src/useUpdater';
 import { C, DEEP_GRADIENT, LIVE_GRADIENT } from './src/theme';
 import {
-  Button, DeviceCard, Icon, Pills, RoundAction, SectionHead, Text, type IconName,
+  Button, DeviceCard, Enter, Icon, Pills, RoundAction, SectionHead, Text, type IconName,
 } from './src/ui';
 
 /** How long after writing a received image we treat clipboard events as our own. */
@@ -91,6 +93,13 @@ function isClipboardImage(mime: string, size: number): boolean {
   return /^image\/(png|jpe?g)$/.test(mime) && size <= MAX_IMAGE_PAYLOAD_BYTES;
 }
 
+/**
+ * Work a closed screen left running. Android can drop the screen while the
+ * background service keeps the app alive, and syncing should carry on until a
+ * new screen takes over.
+ */
+const leftRunning: (() => void)[] = [];
+
 export default function App() {
   return (
     <SafeAreaProvider>
@@ -116,6 +125,7 @@ function Main() {
   const [manualSent, setManualSent] = useState(false);
   const [confirmUnpair, setConfirmUnpair] = useState(false);
   const [accessibilityEnabled, setAccessibilityEnabled] = useState(true); // optimistic
+  const [batteryUnrestricted, setBatteryUnrestricted] = useState(true); // optimistic
   const [notifListenerEnabled, setNotifListenerEnabled] = useState(true); // optimistic
 
   const updater = useUpdater();
@@ -150,6 +160,19 @@ function Main() {
     fileName: string;
     mimeType: string;
   }>>(new Map());
+
+  const unmounting = useRef(false);
+  // First, so it runs before the effects below both on mount and on unmount.
+  useEffect(() => {
+    unmounting.current = false;
+    leftRunning.splice(0).forEach(stop => stop());
+    return () => { unmounting.current = true; };
+  }, []);
+  /** Runs `stop` now, or leaves the work going if only the screen went away. */
+  const stopOrLeave = useCallback((stop: () => void) => {
+    if (unmounting.current) leftRunning.push(stop);
+    else stop();
+  }, []);
 
   /* ── Toast ── */
   const showToast = useCallback((message: string, type: Toast['type'] = 'success') => {
@@ -211,11 +234,13 @@ function Main() {
   /* ── Accessibility service — check on mount and when app foregrounds ── */
   useEffect(() => {
     const check = async () => {
-      const [acc, notif] = await Promise.all([
+      const [acc, battery, notif] = await Promise.all([
         isAccessibilityServiceEnabled(),
+        isBatteryUnrestricted(),
         isNotificationListenerEnabled(),
       ]);
       setAccessibilityEnabled(acc);
+      setBatteryUnrestricted(battery);
       setNotifListenerEnabled(notif);
     };
     check();
@@ -233,29 +258,39 @@ function Main() {
     const unsubRemoved = onNotificationRemoved((key) => {
       client.current?.sendNotificationRemoved(key);
     });
-    return () => { unsubPosted(); unsubRemoved(); };
-  }, []);
+    return () => stopOrLeave(() => { unsubPosted(); unsubRemoved(); });
+  }, [stopOrLeave]);
 
-  /* ── Copies seen by the accessibility service, where Android allows it ── */
-  useEffect(() => onClipboardChanged((text) => {
-    if (text && client.current && hashHex(text) !== lastClip.current) sendText(text);
-  }), [sendText]);
+  /* ── Copies made in other apps ── */
+  useEffect(() => {
+    const stop = onClipboardChanged((text) => {
+      if (text && client.current && hashHex(text) !== lastClip.current) sendText(text);
+    });
+    return () => stopOrLeave(stop);
+  }, [sendText, stopOrLeave]);
 
-  useEffect(() => onClipboardImageChanged((image) => {
-    const drop = () => FileSystem.deleteAsync(image.path, { idempotent: true }).catch(() => { });
-    if (!client.current || Date.now() < selfWriteUntilRef.current
-      || !isClipboardImage(image.mime, image.size)) { drop(); return; }
+  useEffect(() => {
+    const stop = onClipboardImageChanged((image) => {
+      const drop = () => FileSystem.deleteAsync(image.path, { idempotent: true }).catch(() => { });
+      if (!client.current || Date.now() < selfWriteUntilRef.current
+        || !isClipboardImage(image.mime, image.size)) { drop(); return; }
 
-    // The native side has already copied the bytes somewhere we own, so this
-    // read cannot be raced by the source app revoking its grant.
-    FileSystem.readAsStringAsync(image.path, { encoding: FileSystem.EncodingType.Base64 })
-      .then((b64) => {
-        const bytes = base64ToBytes(b64);
-        if (hashHex(bytes) !== lastClip.current) sendImage(bytes, image.mime);
-      })
-      .catch(() => { /* an unreadable copy is not worth surfacing */ })
-      .finally(drop);
-  }), [sendImage]);
+      // The native side has already copied the bytes somewhere we own, so this
+      // read cannot be raced by the source app revoking its grant.
+      FileSystem.readAsStringAsync(image.path, { encoding: FileSystem.EncodingType.Base64 })
+        .then((b64) => {
+          const bytes = base64ToBytes(b64);
+          const ours = appliedImage.current;
+          const size = image.mime === 'image/png' && ours ? pngSize(bytes) : null;
+          // Still the image the PC sent, which Android has re-encoded.
+          if (size && size.width === ours?.width && size.height === ours.height) return;
+          if (hashHex(bytes) !== lastClip.current) sendImage(bytes, image.mime);
+        })
+        .catch(() => { /* an unreadable copy is not worth surfacing */ })
+        .finally(drop);
+    });
+    return () => stopOrLeave(stop);
+  }, [sendImage, stopOrLeave]);
 
   /* ── Hardware back closes a sub-screen rather than quitting the app ── */
   useEffect(() => {
@@ -382,10 +417,10 @@ function Main() {
     client.current = sync;
     sync.connect();
     return () => {
+      // The next screen starts its own service, so only the socket is closed.
+      if (unmounting.current) { leftRunning.push(() => sync.close()); return; }
       sync.close();
       client.current = null;
-      // Stop the service only here — when the component unmounts (app fully
-      // closed) or the user unpairs. Not on disconnect/error.
       stopBackgroundSync();
     };
     // lastHost is only a starting hint; it changing must not reconnect.
@@ -628,15 +663,17 @@ function Main() {
       <StatusBar style="light" />
 
       {toast && (
-        <View
+        <Enter
+          key={toast.message}
+          from={-24}
           style={[S.toast, { top: insets.top + 10 }, toast.type === 'error' && S.toastError]}
-          accessibilityLiveRegion="polite"
         >
           <Text style={S.toastText}>{toast.message}</Text>
-        </View>
+        </Enter>
       )}
 
-      <ScrollView key={tab} contentContainerStyle={S.scroll} showsVerticalScrollIndicator={false}>
+      <ScrollView key={tab} contentContainerStyle={S.grow1} showsVerticalScrollIndicator={false}>
+        <Enter style={S.scroll}>
         {tab === 'home' && (
           <>
             <View style={S.header}>
@@ -720,6 +757,28 @@ function Main() {
                   {!!notice && <Text style={S.errorText}>{notice}</Text>}
                 </View>
 
+                {(!accessibilityEnabled || !batteryUnrestricted) && (
+                  <View style={S.section}>
+                    <SectionHead title="Finish setup" />
+                    <View style={S.card}>
+                      {!accessibilityEnabled && (
+                        <SetupRow
+                          title="Send copies from any app"
+                          detail="Without this, copies only send while ClipLink is open. Turn on ClipLink under Accessibility. If the switch is greyed out, open App info, tap the three dots, then Allow restricted settings."
+                          onPress={openAccessibilitySettings}
+                        />
+                      )}
+                      {!batteryUnrestricted && (
+                        <SetupRow
+                          title="Stay connected in the background"
+                          detail="Stops Android closing ClipLink to save battery when you leave it."
+                          onPress={requestBatteryUnrestricted}
+                        />
+                      )}
+                    </View>
+                  </View>
+                )}
+
                 <DeviceCard name={offer.deviceName} address={lastHost ?? offer.host} online={isConnected} />
 
                 <View style={S.section}>
@@ -735,24 +794,15 @@ function Main() {
                   />
                 </View>
 
-                {(!accessibilityEnabled || !notifListenerEnabled) && (
+                {!notifListenerEnabled && (
                   <View style={S.section}>
                     <SectionHead title="Optional" />
                     <View style={S.card}>
-                      {!accessibilityEnabled && (
-                        <SetupRow
-                          title="Sync copies in the background"
-                          detail="Android blocks this on many phones. If it does nothing on yours, use Send to PC instead; see Settings."
-                          onPress={openAccessibilitySettings}
-                        />
-                      )}
-                      {!notifListenerEnabled && (
-                        <SetupRow
-                          title="Show notifications on your PC"
-                          detail="They cross your network unencrypted, so use this on networks you trust."
-                          onPress={openNotificationListenerSettings}
-                        />
-                      )}
+                      <SetupRow
+                        title="Show notifications on your PC"
+                        detail="They cross your network unencrypted, so use this on networks you trust."
+                        onPress={openNotificationListenerSettings}
+                      />
                     </View>
                   </View>
                 )}
@@ -781,6 +831,7 @@ function Main() {
             <SettingsScreen updater={updater} />
           </>
         )}
+        </Enter>
       </ScrollView>
 
       <View style={[S.tabBar, { paddingBottom: insets.bottom }]} accessibilityRole="tablist">
@@ -884,6 +935,7 @@ function statusDetail(status: Status, offer: PairingOffer): string {
 
 const S = StyleSheet.create({
   root: { flex: 1, backgroundColor: C.void },
+  grow1: { flexGrow: 1 },
   scroll: { padding: 18, paddingBottom: 32, gap: 24, flexGrow: 1 },
   grow: { flex: 1 },
 
