@@ -3,7 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Laptop, Pin, PinOff, Search, Smartphone, Trash2 } from 'lucide-react';
-import { oneLine, timeAgo, type ClipEntry } from './types';
+import { mergeClip, oneLine, timeAgo, type ClipEntry } from './types';
 
 let cached: ReturnType<typeof getCurrentWindow> | null | undefined;
 function overlayWindow() {
@@ -34,7 +34,7 @@ export default function Overlay() {
       .catch(() => { });
 
     const stopClip = listen<ClipEntry>('clip', e =>
-      setHistory(prev => [e.payload, ...prev.filter(c => c.id !== e.payload.id)].slice(0, 50)),
+      setHistory(prev => mergeClip(prev, e.payload, 500)),
     );
 
     const stopFocus = overlayWindow()?.onFocusChanged(({ payload: focused }) => {
@@ -71,8 +71,8 @@ export default function Overlay() {
 
   const paste = useCallback(async (entry: ClipEntry | undefined) => {
     if (!entry) return;
-    // paste_from_overlay: writes clipboard, hides window, then fires Ctrl+V
-    await invoke('paste_from_overlay', { text: entry.text }).catch(() => { });
+    // Writes the clipboard, hides this window, then fires Ctrl+V.
+    await invoke('paste_entry', { id: entry.id }).catch(() => { });
   }, []);
 
   const togglePin = useCallback(async (e: React.MouseEvent, entry: ClipEntry) => {
@@ -129,8 +129,9 @@ export default function Overlay() {
         {entry.pinned && <div className="clip-pin-stripe" />}
 
         <div className="clip-inner">
+          {entry.imageDataUrl && <img className="row-thumb small" src={entry.imageDataUrl} alt="" />}
           <div className="clip-body">
-            <span className="clip-text">{oneLine(entry.text, 70)}</span>
+            <span className="clip-text">{entry.imageDataUrl ? 'Image' : oneLine(entry.text, 70)}</span>
             <span className="clip-meta">
               <span className="clip-origin-tag">
                 {isLocal ? <Laptop size={9} /> : <Smartphone size={9} />}

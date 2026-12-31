@@ -2,9 +2,12 @@
 //! without needing a stored IP address that may have changed.
 //!
 //! Advertises `_cliplink._tcp.local.` with the sync port and the device ID as
-//! a TXT property. The Android client resolves this before falling back to the
-//! stored host list, giving seamless reconnection even after a DHCP lease
-//! changes the PC's IP.
+//! a TXT property.
+//!
+//! Phones use `answer_probes` instead: they broadcast a small UDP packet asking
+//! for one device ID and the PC holding it replies, which gives them its current
+//! address even after a DHCP lease or a whole network change. It also works when
+//! the phone itself is the hotspot, where Android's own mDNS is unreliable.
 //!
 //! Re-advertisement on network change:
 //! A background thread polls the machine's IPv4 addresses every 10 seconds.
@@ -13,7 +16,11 @@
 //! pick up the new address within one mDNS TTL (~10 s) and reconnect.
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use std::{collections::HashSet, net::IpAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, UdpSocket},
+    time::Duration,
+};
 
 const SERVICE_TYPE: &str = "_cliplink._tcp.local.";
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -51,6 +58,43 @@ pub fn advertise(device_id: &str, device_name: &str, port: u16) -> Option<Servic
     });
 
     Some(daemon)
+}
+
+/// Answers "where is this device ID?" broadcasts from paired phones.
+///
+/// Silent unless the ID is ours. A reply only says where to connect: the phone
+/// still checks this PC's public key, so a forged one gains nothing.
+pub fn answer_probes(device_id: &str, port: u16) {
+    let device_id = device_id.to_string();
+    std::thread::spawn(move || {
+        let socket = match UdpSocket::bind(("0.0.0.0", port)) {
+            Ok(socket) => socket,
+            Err(e) => {
+                eprintln!("ClipLink: discovery port {port}/udp is unavailable: {e}");
+                return;
+            }
+        };
+        let mut buf = [0u8; 512];
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok((len, from)) => {
+                    if let Some(reply) = probe_reply(&buf[..len], &device_id, port) {
+                        let _ = socket.send_to(reply.as_bytes(), from);
+                    }
+                }
+                // Windows reports a previous reply's ICMP rejection here.
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    });
+}
+
+fn probe_reply(packet: &[u8], device_id: &str, port: u16) -> Option<String> {
+    let probe: serde_json::Value = serde_json::from_slice(packet).ok()?;
+    if probe["type"] != "cliplink-discover" || probe["id"] != device_id {
+        return None;
+    }
+    Some(serde_json::json!({ "type": "cliplink-here", "id": device_id, "port": port }).to_string())
 }
 
 fn register(daemon: &ServiceDaemon, instance: &str, device_id: &str, port: u16) {
@@ -97,4 +141,17 @@ fn current_ipv4_addrs() -> HashSet<String> {
 
 fn hostname_or_fallback() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "cliplink-pc".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_only_probes_for_this_device() {
+        let ours = br#"{"type":"cliplink-discover","id":"win-1"}"#;
+        assert!(probe_reply(ours, "win-1", 1).unwrap().contains("win-1"));
+        assert!(probe_reply(ours, "win-2", 1).is_none());
+        assert!(probe_reply(b"junk", "win-1", 1).is_none());
+    }
 }

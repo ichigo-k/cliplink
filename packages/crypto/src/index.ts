@@ -87,8 +87,9 @@ export function open(key: Uint8Array, sealedB64: string): string | null {
   }
 }
 
-export function hashHex(text: string): string {
-  return Array.from(sha256(new TextEncoder().encode(text)))
+export function hashHex(data: string | Uint8Array): string {
+  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  return Array.from(sha256(bytes))
     .map(b => b.toString(16).padStart(2, '0'))
     .join('');
 }

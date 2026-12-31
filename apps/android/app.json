@@ -37,6 +37,7 @@
       "./plugins/withClipboardPackage",
       "./plugins/withBackgroundService",
       "./plugins/withShareActivity",
+      "./plugins/withQuickSend",
       "./plugins/withAccessibilityService",
       "./plugins/withNotificationListener",
       [
@@ -44,6 +45,24 @@
         {
           "android": {
             "usesCleartextTraffic": true
+          }
+        }
+      ],
+      [
+        "expo-font",
+        {
+          "android": {
+            "fonts": [
+              {
+                "fontFamily": "Figtree",
+                "fontDefinitions": [
+                { "path": "./assets/fonts/Figtree_400Regular.ttf", "weight": 400 },
+                { "path": "./assets/fonts/Figtree_500Medium.ttf", "weight": 500 },
+                { "path": "./assets/fonts/Figtree_600SemiBold.ttf", "weight": 600 },
+                { "path": "./assets/fonts/Figtree_700Bold.ttf", "weight": 700 }
+                ]
+              }
+            ]
           }
         }
       ],

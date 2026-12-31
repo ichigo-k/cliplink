@@ -38,6 +38,21 @@ export type SettingsView = {
   historyLimit: number;
 };
 
+/** Who is connected right now, and which clips are still on their way. */
+export type SyncStatus = {
+  online: string[];
+  pending: string[];
+};
+
+/** Adds a clip the way the backend does: repeats move up, pins stay on top. */
+export function mergeClip(history: ClipEntry[], entry: ClipEntry, limit: number): ClipEntry[] {
+  const rest = history.filter(c =>
+    c.id !== entry.id
+    && (!entry.text || c.text !== entry.text)
+    && (!entry.imageDataUrl || c.imageDataUrl !== entry.imageDataUrl));
+  return [...rest.filter(c => c.pinned), entry, ...rest.filter(c => !c.pinned)].slice(0, limit);
+}
+
 /** A notification mirrored from the phone. */
 export type PhoneNotification = {
   key: string;
@@ -59,10 +74,10 @@ export type FileReceived = {
 
 export function timeAgo(seconds: number): string {
   const delta = Math.max(0, Math.floor(Date.now() / 1000) - seconds);
-  if (delta < 45) return 'just now';
-  if (delta < 3600) return `${Math.floor(delta / 60)}m`;
-  if (delta < 86400) return `${Math.floor(delta / 3600)}h`;
-  return `${Math.floor(delta / 86400)}d`;
+  if (delta < 60) return 'just now';
+  if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
+  if (delta < 86400) return `${Math.floor(delta / 3600)}h ago`;
+  return `${Math.floor(delta / 86400)}d ago`;
 }
 
 /** Collapses whitespace so multi-line clips stay one row in a list. */

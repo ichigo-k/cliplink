@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_HOTKEY: &str = "CommandOrControl+Shift+V";
+/// What older phone builds call themselves; not a name worth preserving.
+pub const GENERIC_PHONE_NAME: &str = "Android phone";
 pub const DEFAULT_HISTORY_LIMIT: usize = 50;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -81,19 +83,31 @@ impl Settings {
             .unwrap_or_else(Identity::generate)
     }
 
-    pub fn remember(&mut self, device: PairedDevice) {
+    /// Adds or refreshes a phone. A known one keeps its pairing date and any
+    /// name the user gave it, since this runs on every reconnect.
+    pub fn remember(&mut self, mut device: PairedDevice) -> PairedDevice {
+        if let Some(known) = self
+            .paired_devices
+            .iter()
+            .find(|d| d.device_id == device.device_id)
+        {
+            device.paired_at = known.paired_at;
+            if known.device_name != GENERIC_PHONE_NAME {
+                device.device_name = known.device_name.clone();
+            }
+        }
         self.paired_devices
             .retain(|d| d.device_id != device.device_id);
-        self.paired_devices.push(device);
+        self.paired_devices.push(device.clone());
+        device
     }
 
-    pub fn update_last_seen(&mut self, device_id: &str, host: &str, now: u64) {
+    pub fn update_last_seen(&mut self, device_id: &str, now: u64) {
         if let Some(d) = self
             .paired_devices
             .iter_mut()
             .find(|d| d.device_id == device_id)
         {
-            d.last_host = Some(host.to_string());
             d.last_seen = Some(now);
         }
     }

@@ -90,7 +90,7 @@ const GUTTER = 28;
 /** Must match the toast-out animation in styles.css. */
 const EXIT_MS = 160;
 
-const DEFAULT_ACCENT = '#22C55E';
+const DEFAULT_ACCENT = '#6FE39A';
 const FILE_ACCENT = '#60A5FA';
 const LINK_ACCENT = '#C084FC';
 const IMAGE_ACCENT = '#F472B6';

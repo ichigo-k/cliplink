@@ -75,15 +75,19 @@ class ShareModule(private val reactContext: ReactApplicationContext) :
 
         /**
          * Entry point from MainActivity. Safe to call with any intent — anything
-         * that is not a share is ignored.
+         * that is not a share is ignored. Returns whether it held anything.
          */
-        fun handleIntent(ctx: Context, intent: Intent?) {
-            val items = extract(ctx, intent ?: return)
-            if (items.isEmpty()) return
+        fun handleIntent(ctx: Context, intent: Intent?): Boolean {
+            val items = extract(ctx, intent ?: return false)
+            if (items.isEmpty()) return false
 
             synchronized(lock) { pending.addAll(items) }
             flushPending()
+            return true
         }
+
+        /** Whether JS is up and will act on a share without the app opening. */
+        fun isRunning(): Boolean = context?.hasActiveReactInstance() == true
 
         /** Emits everything queued, if and only if JS can receive it. */
         private fun flushPending() {

@@ -59,6 +59,26 @@ After `hello-ack`, either side may push a `clip` at any time.
 `hash`, and `origin` stay in the clear so a receiver can decide whether it cares
 before spending work on decryption.
 
+## Delivery
+
+Peers that list `"clip-ack"` in the `features` of `hello` / `hello-ack` answer
+every clip with `{ "type": "clip-ack", "id": "<clip id>" }`. The sender holds
+each clip until then, and on reconnect re-sends what is left with
+`"replayed": true`. The receiver ignores an `id` it has already seen, and does
+not let a replayed clip overwrite something copied locally after its `sentAt`.
+
+## Finding the PC again
+
+The PC's address changes, so the phone broadcasts this over UDP on port 47123:
+
+```json
+{ "type": "cliplink-discover", "id": "win-a1b2c3d4" }
+```
+
+Only the PC with that device ID replies, with `cliplink-here`, and the packet's
+source is its current address. The reply is not trusted: the phone refuses any
+`hello-ack` whose `publicKey` differs from the one in the QR code.
+
 ## Loop prevention
 
 Without care, A copies → B applies → B's own watcher sees a change → B sends it
@@ -85,5 +105,7 @@ Codes: `nonce_expired`, `nonce_unknown`, `version_unsupported`, `not_paired`,
 
 ## Limits
 
-- Max clip payload: 1 MB. Larger content is a file transfer, not a clipboard event.
-- Heartbeat: client sends `ping` every 20s; desktop closes a socket silent for 60s.
+- Max clip payload: 1 MB of text, 10 MB of image. Larger content is a file
+  transfer, not a clipboard event.
+- Heartbeat: client sends `ping` every 20s and the desktop echoes it. The phone
+  reconnects after two go unanswered; the desktop closes a socket silent for 75s.

@@ -7,19 +7,9 @@
  * about updating is visible and manually driveable from here.
  */
 import React, { useCallback, useEffect, useState } from 'react';
-import {
-  ActivityIndicator,
-  Linking,
-  Pressable,
-  SafeAreaView,
-  ScrollView,
-  StatusBar as RNStatusBar,
-  StyleSheet,
-  Text,
-  View,
-} from 'react-native';
-import { StatusBar } from 'expo-status-bar';
+import { Linking, StyleSheet, View } from 'react-native';
 import { C } from './theme';
+import { Button, Text } from './ui';
 import { notificationsAllowed, requestNotificationPermission } from './updater';
 import type { Updater } from './useUpdater';
 
@@ -27,10 +17,8 @@ const REPO_URL = 'https://github.com/ichigo-k/cliplink';
 
 export function SettingsScreen({
   updater,
-  onClose,
 }: {
   updater: Updater;
-  onClose: () => void;
 }) {
   const { phase, installed, checkedAt, check, download, install } = updater;
   const [notifyOk, setNotifyOk] = useState<boolean | null>(null);
@@ -56,81 +44,74 @@ export function SettingsScreen({
         : null;
 
   return (
-    <SafeAreaView style={S.safe}>
-      <StatusBar style="light" />
-
-      <View style={S.topBar}>
-        <Pressable style={S.backBtn} onPress={onClose} hitSlop={10}>
-          <Text style={S.backText}>‹</Text>
-        </Pressable>
-        <Text style={S.topTitle}>Settings</Text>
-      </View>
-
-      <ScrollView contentContainerStyle={S.scroll} showsVerticalScrollIndicator={false}>
-        {/* ── Updates ── */}
-        <Text style={S.sectionLabel}>Updates</Text>
-        <View style={S.card}>
-          <View style={S.rows}>
-            <View style={S.row}>
-              <Text style={S.key}>Installed version</Text>
-              <Text style={S.val}>v{installed}</Text>
-            </View>
-            <View style={S.row}>
-              <Text style={S.key}>Latest version</Text>
-              <Text style={S.val}>{latest ? `v${latest}` : '—'}</Text>
-            </View>
-            <View style={[S.row, S.rowLast]}>
-              <Text style={S.key}>Last checked</Text>
-              <Text style={S.val}>{checkedAt ? relativeTime(checkedAt) : 'Never'}</Text>
-            </View>
+    <>
+      {/* ── Updates ── */}
+      <Text style={S.sectionLabel}>Updates</Text>
+      <View style={S.card}>
+        <View style={S.rows}>
+          <View style={S.row}>
+            <Text style={S.key}>Installed version</Text>
+            <Text style={S.val}>v{installed}</Text>
           </View>
-
-          <Text style={[S.status, phase.kind === 'failed' && S.statusBad]}>
-            {statusLine(phase, installed)}
-          </Text>
-
-          {phase.kind === 'downloading' && (
-            <View style={S.barTrack}>
-              <View style={[S.barFill, { width: `${Math.round(phase.progress * 100)}%` }]} />
-            </View>
-          )}
-
-          {/* The install path never re-downloads: the APK is already verified
-              complete on disk, so this is just the system installer prompt. */}
-          {phase.kind === 'ready' && (
-            <Pressable style={S.primary} onPress={install}>
-              <Text style={S.primaryText}>Install v{phase.update.version} now</Text>
-            </Pressable>
-          )}
-
-          {(phase.kind === 'available' || phase.kind === 'failed') && !!phase.update && (
-            <Pressable style={S.primary} onPress={download}>
-              <Text style={S.primaryText}>
-                {phase.kind === 'failed' ? 'Try again' : `Download v${phase.update.version}`}
-              </Text>
-            </Pressable>
-          )}
-
-          <Pressable
-            style={[S.ghost, busy && S.ghostDisabled]}
-            onPress={() => check({ manual: true })}
-            disabled={busy}
-          >
-            {busy
-              ? <ActivityIndicator size="small" color={C.muted} />
-              : <Text style={S.ghostText}>Check for updates</Text>}
-          </Pressable>
+          <View style={S.row}>
+            <Text style={S.key}>Latest version</Text>
+            <Text style={S.val}>{latest ? `v${latest}` : '—'}</Text>
+          </View>
+          <View style={S.row}>
+            <Text style={S.key}>Last checked</Text>
+            <Text style={S.val}>{checkedAt ? relativeTime(checkedAt) : 'Never'}</Text>
+          </View>
         </View>
 
-        {/* ── Release notes ── */}
-        {'update' in phase && !!phase.update?.notes && (
-          <>
-            <Text style={S.sectionLabel}>What&apos;s new in v{phase.update.version}</Text>
-            <View style={S.card}>
-              <Text style={S.notes}>{phase.update.notes.trim()}</Text>
-            </View>
+        <Text style={[S.status, phase.kind === 'failed' && S.statusBad]}>
+          {statusLine(phase, installed)}
+        </Text>
+
+        {phase.kind === 'downloading' && (
+          <View style={S.barTrack}>
+            <View style={[S.barFill, { width: `${Math.round(phase.progress * 100)}%` }]} />
+          </View>
+        )}
+
+        {/* The install path never re-downloads: the APK is already verified
+            complete on disk, so this is just the system installer prompt. */}
+        {phase.kind === 'ready' && (
+          <Button label={`Install v${phase.update.version} now`} onPress={install} icon="arrow" />
+        )}
+
+        {(phase.kind === 'available' || phase.kind === 'failed') && !!phase.update && (
+          <Button
+            label={phase.kind === 'failed' ? 'Try again' : `Download v${phase.update.version}`}
+            onPress={download}
+            icon="arrow"
+          />
+        )}
+
+        <Button kind="outline" label="Check for updates" onPress={() => check({ manual: true })} busy={busy} />
+      </View>
+
+      {/* ── Release notes ── */}
+      {'update' in phase && !!phase.update?.notes && (
+        <>
+          <Text style={S.sectionLabel}>What&apos;s new in v{phase.update.version}</Text>
+          <View style={S.card}>
+            <Text style={S.notes}>{phase.update.notes.trim()}</Text>
+          </View>
           </>
         )}
+
+        {/* ── Sending without opening the app ── */}
+        <Text style={S.sectionLabel}>Send from any app</Text>
+        <View style={S.card}>
+          <Text style={S.body}>
+            Select text in any app, then choose Send to PC from the menu that pops up.
+            It may be behind the three dots.
+          </Text>
+          <Text style={S.body}>
+            For anything already copied, add the Send to PC tile: open Quick Settings, tap the
+            pencil, and drag it in.
+          </Text>
+        </View>
 
         {/* ── Notifications ── */}
         <Text style={S.sectionLabel}>Notifications</Text>
@@ -143,9 +124,7 @@ export function SettingsScreen({
               + 'and keeps a notification up while it is syncing in the background.'}
           </Text>
           {notifyOk === false && (
-            <Pressable style={S.ghost} onPress={askNotifications}>
-              <Text style={S.ghostText}>Turn on notifications</Text>
-            </Pressable>
+            <Button kind="outline" label="Turn on notifications" onPress={askNotifications} />
           )}
         </View>
 
@@ -157,19 +136,19 @@ export function SettingsScreen({
               <Text style={S.key}>Encryption</Text>
               <Text style={S.val}>XChaCha20-Poly1305</Text>
             </View>
-            <View style={[S.row, S.rowLast]}>
+            <View style={S.row}>
               <Text style={S.key}>Updates from</Text>
               <Text style={S.val}>GitHub releases</Text>
             </View>
           </View>
-          <Pressable style={S.ghost} onPress={() => Linking.openURL(REPO_URL).catch(() => { })}>
-            <Text style={S.ghostText}>View source on GitHub</Text>
-          </Pressable>
+          <Button
+            kind="outline"
+            label="View source on GitHub"
+            onPress={() => Linking.openURL(REPO_URL).catch(() => { })}
+          />
         </View>
 
-        <View style={{ height: 24 }} />
-      </ScrollView>
-    </SafeAreaView>
+    </>
   );
 }
 
@@ -207,99 +186,19 @@ function relativeTime(at: number): string {
 /* ── Styles ── */
 
 const S = StyleSheet.create({
-  safe: {
-    flex: 1,
-    backgroundColor: C.void,
-    paddingTop: RNStatusBar.currentHeight ?? 0,
-  },
-  topBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingTop: 10,
-    paddingBottom: 6,
-  },
-  backBtn: {
-    width: 36,
-    height: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  backText: { color: C.text, fontSize: 30, lineHeight: 32, fontWeight: '400' },
-  topTitle: { color: C.text, fontSize: 19, fontWeight: '700', letterSpacing: -0.2 },
+  sectionLabel: { fontSize: 19, fontWeight: '500', letterSpacing: -0.2 },
+  card: { borderRadius: 16, borderWidth: 1, borderColor: C.edge, padding: 18, gap: 14, marginTop: -10 },
 
-  scroll: { padding: 18, paddingTop: 8, gap: 8 },
+  rows: { gap: 12 },
+  row: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
+  key: { color: C.muted, fontSize: 14 },
+  val: { fontSize: 14, fontWeight: '500', flexShrink: 1 },
 
-  sectionLabel: {
-    color: C.muted,
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-    textTransform: 'uppercase',
-    marginTop: 14,
-    marginBottom: 2,
-  },
+  status: { color: C.muted, fontSize: 14, lineHeight: 20 },
+  statusBad: { color: C.danger },
+  body: { color: C.muted, fontSize: 14, lineHeight: 20 },
+  notes: { fontSize: 14, lineHeight: 20 },
 
-  card: {
-    backgroundColor: C.card,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: C.edge,
-    padding: 16,
-    gap: 12,
-  },
-
-  rows: {
-    backgroundColor: C.input,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: C.edge,
-  },
-  row: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 12,
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: C.edge,
-  },
-  rowLast: { borderBottomWidth: 0 },
-  key: { color: C.muted, fontSize: 12.5 },
-  val: { color: C.text, fontSize: 12.5, fontWeight: '600', flexShrink: 1 },
-
-  status: { color: C.muted, fontSize: 12.5, lineHeight: 18 },
-  statusBad: { color: '#ffb3a0' },
-  body: { color: C.muted, fontSize: 12.5, lineHeight: 19 },
-  notes: { color: C.text, fontSize: 12.5, lineHeight: 19 },
-
-  barTrack: {
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: C.input,
-    overflow: 'hidden',
-  },
-  barFill: { height: 6, borderRadius: 3, backgroundColor: C.accent },
-
-  primary: {
-    backgroundColor: C.accent,
-    borderRadius: 12,
-    paddingVertical: 13,
-    alignItems: 'center',
-  },
-  primaryText: { color: '#fff', fontWeight: '700', fontSize: 14.5 },
-
-  ghost: {
-    borderColor: C.edgeBright,
-    borderWidth: 1,
-    borderRadius: 11,
-    paddingVertical: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    minHeight: 44,
-  },
-  ghostDisabled: { opacity: 0.6 },
-  ghostText: { color: C.text, fontWeight: '600', fontSize: 13.5 },
+  barTrack: { height: 6, borderRadius: 3, backgroundColor: C.raised, overflow: 'hidden' },
+  barFill: { height: 6, borderRadius: 3, backgroundColor: C.mint },
 });

@@ -6,23 +6,25 @@ import {
   ActivityIndicator,
   AppState,
   BackHandler,
+  Platform,
   type AppStateStatus,
-  Image,
+  Linking,
   Pressable,
-  SafeAreaView,
   ScrollView,
-  StatusBar as RNStatusBar,
   StyleSheet,
-  Text,
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as Clipboard from 'expo-clipboard';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as SecureStore from 'expo-secure-store';
-import { identityFromB64, secretToB64, type Identity } from '@cliplink/crypto';
-import { parsePairingOffer, type PairingOffer } from '@cliplink/protocol';
+import * as IntentLauncher from 'expo-intent-launcher';
+import { hashHex, identityFromB64, secretToB64, type Identity } from '@cliplink/crypto';
+import { MAX_IMAGE_PAYLOAD_BYTES, parsePairingOffer, type PairingOffer } from '@cliplink/protocol';
+import { base64ToBytes, bytesToBase64, pngSize } from './src/bytes';
+import { ActivityList, type ActivityItem } from './src/Activity';
 import { newIdentity, SyncClient, type Status } from './src/client';
 import {
   startBackgroundSync,
@@ -50,15 +52,10 @@ import {
 } from './src/shareService';
 import { SettingsScreen } from './src/SettingsScreen';
 import { useUpdater, type Updater } from './src/useUpdater';
-import { C } from './src/theme';
-
-/**
- * How many offline clips to hold before the oldest start falling off.
- *
- * Bounded because the queue survives an arbitrarily long disconnection and a
- * clip can be a full document's worth of text.
- */
-const MAX_PENDING_CLIPS = 20;
+import { C, DEEP_GRADIENT, LIVE_GRADIENT } from './src/theme';
+import {
+  Button, DeviceCard, Icon, Pills, RoundAction, SectionHead, Text, type IconName,
+} from './src/ui';
 
 /** How long after writing a received image we treat clipboard events as our own. */
 const SELF_WRITE_GRACE_MS = 2500;
@@ -66,20 +63,54 @@ const SELF_WRITE_GRACE_MS = 2500;
 const IDENTITY_KEY = 'cliplink.identity';
 const OFFER_KEY = 'cliplink.offer';
 const LAST_HOST_KEY = 'cliplink.lastHost';
+const LAST_CLIP_KEY = 'cliplink.lastClip';
+const MAX_ACTIVITY = 30;
+/** How many of those the home screen shows. */
+const RECENT = 4;
+
+const TABS = [
+  { id: 'home', label: 'Home', icon: 'home' },
+  { id: 'history', label: 'History', icon: 'history' },
+  { id: 'settings', label: 'Settings', icon: 'settings' },
+] as const satisfies readonly { id: string; label: string; icon: IconName }[];
+type Tab = (typeof TABS)[number]['id'];
+
+const DIRECTIONS = [
+  { id: 'all', label: 'All' },
+  { id: 'in', label: 'From PC' },
+  { id: 'out', label: 'To PC' },
+] as const;
 
 type Toast = { message: string; type: 'success' | 'error' | 'info' };
 
-type ReceivedClip = { text: string; imageB64?: string; fileName?: string; filePath?: string; at: number };
+const PHONE_NAME: string =
+  (Platform.constants as { Model?: string } | undefined)?.Model ?? 'Android phone';
+
+/** Formats the PC can put on its clipboard; anything else goes as a file. */
+function isClipboardImage(mime: string, size: number): boolean {
+  return /^image\/(png|jpe?g)$/.test(mime) && size <= MAX_IMAGE_PAYLOAD_BYTES;
+}
 
 export default function App() {
+  return (
+    <SafeAreaProvider>
+      <Main />
+    </SafeAreaProvider>
+  );
+}
+
+function Main() {
+  const insets = useSafeAreaInsets();
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [offer, setOffer] = useState<PairingOffer | null>(null);
   const [lastHost, setLastHost] = useState<string | undefined>(undefined);
   const [status, setStatus] = useState<Status>({ state: 'idle' });
   const [scanning, setScanning] = useState(false);
-  const [received, setReceived] = useState<ReceivedClip[]>([]);
+  const [activity, setActivity] = useState<ActivityItem[]>([]);
+  const [waiting, setWaiting] = useState(0);
   const [notice, setNotice] = useState('');
-  const [showSettings, setShowSettings] = useState(false);
+  const [tab, setTab] = useState<Tab>('home');
+  const [direction, setDirection] = useState<(typeof DIRECTIONS)[number]['id']>('all');
   const [permission, requestPermission] = useCameraPermissions();
   const [toast, setToast] = useState<Toast | null>(null);
   const [manualSent, setManualSent] = useState(false);
@@ -91,29 +122,21 @@ export default function App() {
 
   const client = useRef<SyncClient | null>(null);
   const handledScan = useRef(false);
-  const lastSentRef = useRef('');
   /**
-   * Clips copied while the socket was down, oldest first.
-   *
-   * send() reports failure by returning false, and we used to drop the clip on
-   * the floor when it did. On a phone that is the common case rather than the
-   * rare one: dozing, a Wi-Fi handover, or the screen going off all break the
-   * socket for a few seconds while the user carries on copying, and every copy
-   * made inside that window was gone for good. Holding them here and flushing
-   * on reconnect is what makes "copy on the phone, paste on the PC" dependable
-   * rather than dependent on the radio.
-   *
-   * Ordered and replayed in full rather than collapsed to the newest, because
-   * the PC keeps clipboard history: the end state of its clipboard is the same
-   * either way, but replaying everything is what keeps the history honest.
+   * Hash of the clip both devices last agreed on, sent or received. Stored, so
+   * opening the app does not push an old clipboard over a newer one on the PC.
    */
-  const pendingClips = useRef<string[]>([]);
+  const lastClip = useRef('');
+  /** When the user last copied something here, in Unix seconds. */
+  const lastLocalCopy = useRef(0);
+  /** Size of the last image the PC gave us; Android re-encodes the bytes. */
+  const appliedImage = useRef<{ width: number; height: number } | null>(null);
   /**
    * Timestamp until which an incoming clipboard image is ours, not the user's.
    *
    * Applying an image from the PC writes to the system clipboard, which makes
    * the accessibility service fire as though the user had copied it. Text is
-   * caught exactly by comparing against lastSentRef, but an image does not
+   * caught exactly by comparing against lastClip, but an image does not
    * survive the round trip byte-identical, since Android re-encodes it, so
    * neither that check nor the desktop's content-hash suppressor can catch the
    * bounce. A brief window after our own write is the guard that does work.
@@ -135,6 +158,34 @@ export default function App() {
     toastTimer.current = setTimeout(() => setToast(null), 2600);
   }, []);
 
+  const rememberClip = useCallback((data: string | Uint8Array) => {
+    lastClip.current = hashHex(data);
+    SecureStore.setItemAsync(LAST_CLIP_KEY, lastClip.current).catch(() => { });
+  }, []);
+
+  const log = useCallback((item: Omit<ActivityItem, 'id' | 'at'>) => {
+    const at = Date.now();
+    setActivity(prev => [
+      { ...item, id: `${at}-${Math.random()}`, at },
+      ...prev.filter(p => !item.text || p.text !== item.text),
+    ].slice(0, MAX_ACTIVITY));
+  }, []);
+
+  /** Sends text the user copied here. False if it is waiting for the PC. */
+  const sendText = useCallback((text: string): boolean => {
+    rememberClip(text);
+    lastLocalCopy.current = Math.floor(Date.now() / 1000);
+    log({ direction: 'out', text });
+    return client.current?.send(text) ?? false;
+  }, [log, rememberClip]);
+
+  const sendImage = useCallback((bytes: Uint8Array, mime: string): boolean => {
+    rememberClip(bytes);
+    lastLocalCopy.current = Math.floor(Date.now() / 1000);
+    log({ direction: 'out', image: `data:${mime};base64,${bytesToBase64(bytes)}` });
+    return client.current?.sendImage(bytes) ?? false;
+  }, [log, rememberClip]);
+
   /* ── Bootstrap ── */
   useEffect(() => {
     (async () => {
@@ -146,13 +197,14 @@ export default function App() {
         await SecureStore.setItemAsync(IDENTITY_KEY, secretToB64(fresh));
         setIdentity(fresh);
       }
+      lastClip.current = (await SecureStore.getItemAsync(LAST_CLIP_KEY)) ?? '';
+      // Before the offer: setting that is what starts the connection.
+      setLastHost((await SecureStore.getItemAsync(LAST_HOST_KEY)) ?? undefined);
       const storedOffer = await SecureStore.getItemAsync(OFFER_KEY);
       if (storedOffer) {
         try { setOffer(JSON.parse(storedOffer)); }
         catch { await SecureStore.deleteItemAsync(OFFER_KEY); }
       }
-      const storedLastHost = await SecureStore.getItemAsync(LAST_HOST_KEY);
-      if (storedLastHost) setLastHost(storedLastHost);
     })();
   }, []);
 
@@ -184,86 +236,37 @@ export default function App() {
     return () => { unsubPosted(); unsubRemoved(); };
   }, []);
 
-  /**
-   * Pushes the backlog, keeping anything the socket still will not take.
-   *
-   * Called on every transition to connected, which the client emits directly
-   * after deriving the session key, so send() has everything it needs by then.
-   */
-  const flushPendingClips = useCallback(() => {
-    const c = client.current;
-    if (!c || pendingClips.current.length === 0) return;
+  /* ── Copies seen by the accessibility service, where Android allows it ── */
+  useEffect(() => onClipboardChanged((text) => {
+    if (text && client.current && hashHex(text) !== lastClip.current) sendText(text);
+  }), [sendText]);
 
-    const queued = pendingClips.current;
-    pendingClips.current = [];
-    for (let i = 0; i < queued.length; i++) {
-      if (!c.send(queued[i])) {
-        // The socket went away again mid-flush. Keep the remainder, including
-        // the one that just failed, for the next time we come up.
-        pendingClips.current = queued.slice(i);
-        return;
-      }
-      lastSentRef.current = queued[i];
-    }
-  }, []);
+  useEffect(() => onClipboardImageChanged((image) => {
+    const drop = () => FileSystem.deleteAsync(image.path, { idempotent: true }).catch(() => { });
+    if (!client.current || Date.now() < selfWriteUntilRef.current
+      || !isClipboardImage(image.mime, image.size)) { drop(); return; }
 
-  /* ── Auto-sync from accessibility service clipboard events ── */
-  useEffect(() => {
-    const unsub = onClipboardChanged((text) => {
-      if (!text || text === lastSentRef.current) return;
-
-      // Silent on success, so it does not interrupt whatever the user is doing.
-      if (client.current?.send(text)) {
-        lastSentRef.current = text;
-        return;
-      }
-
-      // Not connected. Hold it rather than lose it.
-      const queue = pendingClips.current;
-      if (queue[queue.length - 1] === text) return; // same clip, fired twice
-      queue.push(text);
-      if (queue.length > MAX_PENDING_CLIPS) {
-        queue.splice(0, queue.length - MAX_PENDING_CLIPS);
-      }
-    });
-    return unsub;
-  }, []);
-
-  /* ── Same, for screenshots and copied images ── */
-  useEffect(() => {
-    const unsub = onClipboardImageChanged((image) => {
-      const drop = () => FileSystem.deleteAsync(image.path, { idempotent: true }).catch(() => { });
-
-      const c = client.current;
-      if (!c || Date.now() < selfWriteUntilRef.current) { drop(); return; }
-      if (image.size > MAX_SHARE_BYTES) { drop(); return; }
-
-      // The native side has already copied the bytes somewhere we own, so this
-      // read cannot be raced by the source app revoking its grant.
-      FileSystem.readAsStringAsync(image.path, { encoding: FileSystem.EncodingType.Base64 })
-        .then((b64) => {
-          if (b64 === lastSentRef.current) return;
-          const binary = atob(b64);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          if (c.sendImage(bytes)) lastSentRef.current = b64;
-        })
-        .catch(() => { /* an unreadable copy is not worth surfacing */ })
-        .finally(drop);
-    });
-    return unsub;
-  }, []);
+    // The native side has already copied the bytes somewhere we own, so this
+    // read cannot be raced by the source app revoking its grant.
+    FileSystem.readAsStringAsync(image.path, { encoding: FileSystem.EncodingType.Base64 })
+      .then((b64) => {
+        const bytes = base64ToBytes(b64);
+        if (hashHex(bytes) !== lastClip.current) sendImage(bytes, image.mime);
+      })
+      .catch(() => { /* an unreadable copy is not worth surfacing */ })
+      .finally(drop);
+  }), [sendImage]);
 
   /* ── Hardware back closes a sub-screen rather than quitting the app ── */
   useEffect(() => {
-    if (!showSettings && !scanning) return;
+    if (tab === 'home' && !scanning) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      setShowSettings(false);
-      setScanning(false);
+      if (scanning) setScanning(false);
+      else setTab('home');
       return true; // handled — don't let Android pop the activity
     });
     return () => sub.remove();
-  }, [showSettings, scanning]);
+  }, [tab, scanning]);
 
   /* ── Socket lifecycle ── */
   useEffect(() => {
@@ -279,52 +282,54 @@ export default function App() {
     // on unmount/unpair), the JS thread stays warm through all reconnects.
     startBackgroundSync().then(() => updateBackgroundStatus('connecting'));
 
-    const sync = new SyncClient(offer, identity, 'Android phone', {
+    const sync = new SyncClient(offer, identity, PHONE_NAME, {
       onStatus: (s) => {
         setStatus(s);
         if (s.state === 'connected') {
-          const h = (sync as any).host as string | undefined;
-          if (h) {
-            setLastHost(h);
-            SecureStore.setItemAsync(LAST_HOST_KEY, h).catch(() => { });
-          }
           updateBackgroundStatus('connected', s.deviceName);
-          // Anything copied while we were down goes out now.
-          flushPendingClips();
         } else if (s.state === 'connecting') {
           updateBackgroundStatus('connecting');
         } else if (s.state === 'error') {
           updateBackgroundStatus('reconnecting');
         }
       },
-      onClip: async (text) => {
+      onHost: (host) => {
+        setLastHost(host);
+        SecureStore.setItemAsync(LAST_HOST_KEY, host).catch(() => { });
+      },
+      onQueueChange: setWaiting,
+      onClip: async (text, meta) => {
+        log({ direction: 'in', text });
+        // Copied on the PC a while ago, and something newer was copied here.
+        if (meta.replayed && meta.sentAt < lastLocalCopy.current) return;
+
         // Text survives the round trip byte-for-byte, so remembering it is an
         // exact guard against the write below bouncing straight back.
-        lastSentRef.current = text;
-        try { await Clipboard.setStringAsync(text); } catch { /* best effort */ }
-        // Auto-open URLs that come from the PC
-        const trimmed = text.trim();
-        if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-          try {
-            const { Linking } = await import('react-native');
-            const canOpen = await Linking.canOpenURL(trimmed);
-            if (canOpen) Linking.openURL(trimmed);
-          } catch { /* best effort */ }
-        }
-        setReceived(prev => [{ text, at: Date.now() }, ...prev].slice(0, 20));
-        showToast('Clipboard synced from PC ✓', 'info');
-      },
-      onImageClip: async (pngBase64) => {
-        selfWriteUntilRef.current = Date.now() + SELF_WRITE_GRACE_MS;
+        rememberClip(text);
         try {
-          const path = `${FileSystem.cacheDirectory}cliplink_incoming.png`;
-          await FileSystem.writeAsStringAsync(path, pngBase64, {
-            encoding: FileSystem.EncodingType.Base64,
-          });
-          await Clipboard.setImageAsync(path);
-        } catch { /* best effort */ }
-        setReceived(prev => [{ imageB64: pngBase64, text: '', at: Date.now() }, ...prev].slice(0, 20));
-        showToast('Image synced from PC ✓', 'info');
+          await Clipboard.setStringAsync(text);
+          showToast('Copied from your PC', 'info');
+        } catch {
+          showToast('Could not write to the clipboard', 'error');
+        }
+        // Open a fresh link from the PC, but never a backlog of them.
+        const url = text.trim();
+        if (!meta.replayed && /^https?:\/\//.test(url)) Linking.openURL(url).catch(() => { });
+      },
+      onImageClip: async (png, meta) => {
+        const b64 = bytesToBase64(png);
+        log({ direction: 'in', image: `data:image/png;base64,${b64}` });
+        if (meta.replayed && meta.sentAt < lastLocalCopy.current) return;
+
+        selfWriteUntilRef.current = Date.now() + SELF_WRITE_GRACE_MS;
+        appliedImage.current = pngSize(png);
+        rememberClip(png);
+        try {
+          await Clipboard.setImageAsync(b64);
+          showToast('Image copied from your PC', 'info');
+        } catch {
+          showToast('Could not copy the image', 'error');
+        }
       },
       onFileStart: (transferId, fileName, totalChunks, mimeType) => {
         fileBuffers.current.set(transferId, {
@@ -342,27 +347,23 @@ export default function App() {
 
         // All chunks received — reassemble and save
         if (buf.chunks.size === totalChunks) {
-          const assembled = new Uint8Array(
-            Array.from({ length: totalChunks }, (_, i) => buf.chunks.get(i)!)
-              .flatMap(chunk => Array.from(chunk))
-          );
+          const parts = Array.from({ length: totalChunks }, (_, i) => buf.chunks.get(i)!);
+          const assembled = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+          let offset = 0;
+          for (const part of parts) { assembled.set(part, offset); offset += part.length; }
           fileBuffers.current.delete(transferId);
 
-          // Convert to base64 and save to Downloads via expo-file-system
           try {
-            const b64 = btoa(String.fromCharCode(...assembled));
-            const dest = `${FileSystem.documentDirectory}${buf.fileName}`;
+            const b64 = bytesToBase64(assembled);
+            // The name comes off the network, so it must stay a plain name.
+            const safeName = buf.fileName.replace(/[/\\:%?#]/g, '_');
+            const dest = `${FileSystem.documentDirectory}${safeName}`;
             await FileSystem.writeAsStringAsync(dest, b64, {
               encoding: FileSystem.EncodingType.Base64,
             });
             // Send ack
             client.current?.sendFileAck(transferId, true);
-            setReceived(prev => [{
-              text: '',
-              fileName: buf.fileName,
-              filePath: dest,
-              at: Date.now(),
-            }, ...prev].slice(0, 20));
+            log({ direction: 'in', fileName: buf.fileName, filePath: dest, mimeType: buf.mimeType });
             showToast(`${buf.fileName} saved ✓`, 'success');
           } catch (e) {
             client.current?.sendFileAck(transferId, false, String(e));
@@ -387,48 +388,45 @@ export default function App() {
       // closed) or the user unpairs. Not on disconnect/error.
       stopBackgroundSync();
     };
-  }, [offer, identity, showToast, flushPendingClips]);
+    // lastHost is only a starting hint; it changing must not reconnect.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offer, identity, showToast, log, rememberClip]);
 
-  /* ── Auto-send on foreground ── */
+  /* ── Send on opening the app, the one moment Android always allows a read ── */
+  const isConnected = status.state === 'connected';
+
   const tryAutoSend = useCallback(async () => {
-    const c = client.current;
-    if (!c || status.state !== 'connected') return;
-
-    // Try image first — if the user took a screenshot it lands as an image
-    // on the clipboard, not text.
+    if (!client.current?.connected) return;
     try {
-      const hasImage = await Clipboard.hasImageAsync();
-      if (hasImage) {
+      if (await Clipboard.hasImageAsync()) {
         const img = await Clipboard.getImageAsync({ format: 'png' });
-        const b64 = img?.data ?? null;
-        if (b64 && b64 !== lastSentRef.current) {
-          const binary = atob(b64);
-          const bytes = new Uint8Array(binary.length);
-          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-          if (c.sendImage(bytes)) {
-            lastSentRef.current = b64;
-            showToast('Image sent to your PC ✓');
-            return;
-          }
-        }
+        if (!img?.data) return;
+        const ours = appliedImage.current;
+        if (ours?.width === img.size.width && ours?.height === img.size.height) return;
+        // The library returns a data: URL, not bare base64.
+        const bytes = base64ToBytes(img.data.slice(img.data.indexOf(',') + 1));
+        if (hashHex(bytes) === lastClip.current || bytes.length > MAX_IMAGE_PAYLOAD_BYTES) return;
+        appliedImage.current = null;
+        if (sendImage(bytes, 'image/png')) showToast('Image sent to your PC');
+        return;
       }
-    } catch { /* image clipboard read may not be available */ }
-
-    // Fallback to text
-    const text = await Clipboard.getStringAsync();
-    if (!text || text === lastSentRef.current) return;
-    if (c.send(text)) {
-      lastSentRef.current = text;
-      showToast('Sent to your PC ✓');
-    }
-  }, [status, showToast]);
+      const text = await Clipboard.getStringAsync();
+      if (!text || hashHex(text) === lastClip.current) return;
+      if (sendText(text)) showToast('Sent to your PC');
+    } catch { /* the clipboard is unreadable right now; the next focus retries */ }
+  }, [sendImage, sendText, showToast]);
 
   useEffect(() => {
-    tryAutoSend();
-    const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
-      if (next === 'active') tryAutoSend();
+    if (isConnected) tryAutoSend();
+  }, [isConnected, tryAutoSend]);
+
+  useEffect(() => {
+    const active = AppState.addEventListener('change', (next: AppStateStatus) => {
+      if (next === 'active') client.current?.wake();
     });
-    return () => sub.remove();
+    // 'active' comes before the window has focus, when reads still return empty.
+    const focus = AppState.addEventListener('focus', () => { tryAutoSend(); });
+    return () => { active.remove(); focus.remove(); };
   }, [tryAutoSend]);
 
   /* ── Share sheet: text, images, documents, multi-select ── */
@@ -441,9 +439,9 @@ export default function App() {
     const c = client.current;
     if (!c) return false;
 
+    // Text and images queue themselves, so they count as handled either way.
     if (item.kind === 'text') {
-      if (!c.send(item.text)) return false;
-      lastSentRef.current = item.text;
+      sendText(item.text);
       return true;
     }
 
@@ -457,15 +455,17 @@ export default function App() {
       const b64 = await FileSystem.readAsStringAsync(item.path, {
         encoding: FileSystem.EncodingType.Base64,
       });
-      const binary = atob(b64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const bytes = base64ToBytes(b64);
 
       // An image goes over the clipboard channel so it lands on the PC
       // clipboard ready to paste; everything else is a file transfer.
-      const ok = item.mime.startsWith('image/')
-        ? c.sendImage(bytes)
-        : c.sendFile(bytes, item.name, item.mime) !== null;
+      let ok = true;
+      if (isClipboardImage(item.mime, item.size)) {
+        sendImage(bytes, item.mime);
+      } else {
+        ok = await c.sendFile(bytes, item.name, item.mime);
+        if (ok) log({ direction: 'out', fileName: item.name });
+      }
 
       if (ok) FileSystem.deleteAsync(item.path, { idempotent: true }).catch(() => { });
       return ok;
@@ -473,7 +473,7 @@ export default function App() {
       showToast(`Could not read ${item.name}`, 'error');
       return true; // Unreadable is permanent — do not retry forever.
     }
-  }, [showToast]);
+  }, [log, sendImage, sendText, showToast]);
 
   /**
    * Sends a batch, waiting for the socket if the app was launched by the share
@@ -497,7 +497,10 @@ export default function App() {
 
     const sent = items.length - queue.length;
     if (sent > 0) {
-      showToast(sent === 1 ? 'Shared to your PC ✓' : `${sent} items sent to your PC ✓`);
+      const what = sent === 1 ? '1 item' : `${sent} items`;
+      showToast(client.current?.connected
+        ? `Sent ${what} to your PC`
+        : `${what} will send when your PC is back`, client.current?.connected ? 'success' : 'info');
     }
     if (queue.length) {
       showToast('Could not reach your PC — is it running?', 'error');
@@ -543,17 +546,20 @@ export default function App() {
   }, [permission, requestPermission]);
 
   const sendClipboard = useCallback(async () => {
+    if (await Clipboard.hasImageAsync().catch(() => false)) {
+      appliedImage.current = null;
+      lastClip.current = '';
+      return tryAutoSend();
+    }
     const text = await Clipboard.getStringAsync();
-    if (!text) return showToast('Clipboard is empty', 'error');
-    if (client.current?.send(text)) {
-      lastSentRef.current = text;
+    if (!text) return showToast('Your clipboard is empty', 'error');
+    if (sendText(text)) {
       setManualSent(true);
-      showToast('Sent to your PC ✓');
       setTimeout(() => setManualSent(false), 1600);
     } else {
-      showToast('Not connected yet', 'error');
+      showToast('Saved. It will send when your PC is back.', 'info');
     }
-  }, [showToast]);
+  }, [sendText, showToast, tryAutoSend]);
 
   const unpair = useCallback(async () => {
     await SecureStore.deleteItemAsync(OFFER_KEY);
@@ -561,41 +567,36 @@ export default function App() {
     setOffer(null);
     setLastHost(undefined);
     setStatus({ state: 'idle' });
-    setReceived([]);
-    lastSentRef.current = '';
+    setActivity([]);
+    setWaiting(0);
+    lastClip.current = '';
   }, []);
 
-  const copyReceived = useCallback(async (text: string) => {
-    await Clipboard.setStringAsync(text);
-    showToast('Copied ✓');
-  }, [showToast]);
-
-  const copyReceivedImage = useCallback(async (b64: string) => {
+  /** Copies an activity item back to this phone's clipboard, or opens a file. */
+  const reuse = useCallback(async (item: ActivityItem): Promise<boolean> => {
     try {
-      const path = `${FileSystem.cacheDirectory}cliplink_recopy.png`;
-      await FileSystem.writeAsStringAsync(path, b64, {
-        encoding: FileSystem.EncodingType.Base64,
-      });
-      await Clipboard.setImageAsync(path);
-      showToast('Image copied ✓');
+      if (item.filePath) {
+        await IntentLauncher.startActivityAsync('android.intent.action.VIEW', {
+          data: await FileSystem.getContentUriAsync(item.filePath),
+          type: item.mimeType,
+          flags: 1, // FLAG_GRANT_READ_URI_PERMISSION
+        });
+        return false;
+      }
+      if (item.image) {
+        selfWriteUntilRef.current = Date.now() + SELF_WRITE_GRACE_MS;
+        await Clipboard.setImageAsync(item.image.slice(item.image.indexOf(',') + 1));
+        return true;
+      }
+      if (item.text) {
+        await Clipboard.setStringAsync(item.text);
+        return true;
+      }
     } catch {
-      showToast('Could not copy image', 'error');
+      showToast(item.filePath ? 'No app can open this file' : 'Could not copy that', 'error');
     }
+    return false;
   }, [showToast]);
-
-  const openFile = useCallback(async (filePath: string, fileName: string) => {
-    try {
-      const { Linking } = await import('react-native');
-      await Linking.openURL(filePath);
-    } catch {
-      showToast(`Could not open ${fileName}`, 'error');
-    }
-  }, [showToast]);
-
-  /* ── Settings screen ── */
-  if (showSettings) {
-    return <SettingsScreen updater={updater} onClose={() => setShowSettings(false)} />;
-  }
 
   /* ── Scanner screen ── */
   if (scanning) {
@@ -610,262 +611,242 @@ export default function App() {
         />
         <View style={S.scanDim} pointerEvents="none" />
         <View style={S.reticle} pointerEvents="none" />
-        <SafeAreaView style={S.scanOverlay}>
+        <View style={[S.scanOverlay, { paddingBottom: insets.bottom + 28 }]}>
           <Text style={S.scanHint}>Point at the QR code on your PC</Text>
           {!!notice && <Text style={S.errorText}>{notice}</Text>}
-          <Pressable style={S.ghost} onPress={() => setScanning(false)}>
-            <Text style={S.ghostText}>Cancel</Text>
-          </Pressable>
-        </SafeAreaView>
+          <Button label="Cancel" onPress={() => setScanning(false)} />
+        </View>
       </View>
     );
   }
 
-  const dotColor =
-    status.state === 'connected' ? C.green :
-      status.state === 'error' ? C.danger : C.faint;
-  const isConnected = status.state === 'connected';
   const updateBadge = badgeFor(updater.phase);
+  const shown = activity.filter(i => direction === 'all' || i.direction === direction);
 
   return (
-    <SafeAreaView style={S.safe}>
+    <View style={[S.root, { paddingTop: insets.top }]}>
       <StatusBar style="light" />
 
-      {/* ── Toast ── */}
       {toast && (
-        <View style={[S.toast,
-        toast.type === 'error' && S.toastError,
-        toast.type === 'info' && S.toastInfo,
-        ]}>
+        <View
+          style={[S.toast, { top: insets.top + 10 }, toast.type === 'error' && S.toastError]}
+          accessibilityLiveRegion="polite"
+        >
           <Text style={S.toastText}>{toast.message}</Text>
         </View>
       )}
 
-      <ScrollView
-        contentContainerStyle={S.scroll}
-        showsVerticalScrollIndicator={false}
-      >
-        {/* ── Header ── */}
-        <View style={S.header}>
-          <View style={S.logoWrap}>
-            <Image source={require('./assets/adaptive-icon.png')} style={S.logo} />
-          </View>
-          <View style={{ flex: 1 }}>
-            <Text style={S.brand}>ClipLink</Text>
-            <Text style={S.tagline}>Clipboard, everywhere.</Text>
-          </View>
-          {/* Update pill — only while there is something newer to act on.
-              Tapping goes to Settings rather than installing straight away, so
-              the version and release notes are visible before committing. */}
-          {!!updateBadge && (
-            <Pressable
-              style={[S.updateBadge, updateBadge.busy && S.updateBadgeDl]}
-              onPress={() => setShowSettings(true)}
-            >
-              {updateBadge.busy
-                ? <ActivityIndicator size={12} color="#fff" />
-                : <Text style={S.updateBadgeText}>{updateBadge.label}</Text>}
-            </Pressable>
-          )}
-
-          <Pressable style={S.gear} onPress={() => setShowSettings(true)} hitSlop={8}>
-            <Text style={S.gearText}>⚙</Text>
-          </Pressable>
-        </View>
-
-        {/* ── Status hero card ── */}
-        <View style={[S.heroCard, isConnected && S.heroCardConnected]}>
-          {/* Big status indicator */}
-          <View style={S.heroTop}>
-            <View style={[S.heroDot, {
-              backgroundColor: dotColor,
-              shadowColor: dotColor, shadowOpacity: isConnected ? 0.6 : 0,
-              shadowRadius: 8, elevation: isConnected ? 4 : 0
-            }]} />
-            <Text style={S.heroStatus}>
-              {offer ? statusTitle(status) : 'Not paired'}
-            </Text>
-            {status.state === 'connecting' && (
-              <ActivityIndicator size="small" color={C.accentLt} style={{ marginLeft: 4 }} />
-            )}
-          </View>
-
-          {/* Sub-text */}
-          <Text style={S.heroSub}>
-            {offer
-              ? statusDetail(status, offer)
-              : 'Open ClipLink on your Windows PC and scan the QR code shown there.'}
-          </Text>
-
-          {/* Error detail */}
-          {status.state === 'error' && !!status.detail && (
-            <View style={S.hintBox}>
-              <Text style={S.hintText}>{status.detail}</Text>
-            </View>
-          )}
-          {!!notice && <Text style={S.errorText}>{notice}</Text>}
-
-          {/* CTA */}
-          {!offer ? (
-            <Pressable style={S.primary} onPress={startScanning}>
-              <Text style={S.primaryText}>Scan pairing code</Text>
-            </Pressable>
-          ) : (
-            isConnected && (
-              <Pressable
-                style={[S.primary, manualSent && S.primaryDone]}
-                onPress={sendClipboard}
-              >
-                <Text style={S.primaryText}>
-                  {manualSent ? '✓ Sent to PC' : 'Send clipboard now'}
-                </Text>
-              </Pressable>
-            )
-          )}
-        </View>
-
-        {/* ── Accessibility service nudge ── */}
-        {!!offer && !accessibilityEnabled && (
-          <View style={S.accessBanner}>
-            <View style={{ flex: 1, gap: 3 }}>
-              <Text style={S.accessTitle}>Enable auto-sync</Text>
-              <Text style={S.accessSub}>
-                Allow ClipLink to detect copies so text syncs to your PC instantly — no tapping needed.
-              </Text>
-            </View>
-            <Pressable style={S.accessBtn} onPress={openAccessibilitySettings}>
-              <Text style={S.accessBtnText}>Enable</Text>
-            </Pressable>
-          </View>
-        )}
-
-        {/* ── Notification listener nudge ── */}
-        {!!offer && !notifListenerEnabled && (
-          <View style={[S.accessBanner, S.notifBanner]}>
-            <View style={{ flex: 1, gap: 3 }}>
-              <Text style={S.accessTitle}>Mirror notifications</Text>
-              <Text style={S.accessSub}>
-                Let ClipLink forward your phone notifications to your PC so you never miss a message.
-              </Text>
-            </View>
-            <Pressable style={[S.accessBtn, S.notifBtn]} onPress={openNotificationListenerSettings}>
-              <Text style={S.accessBtnText}>Enable</Text>
-            </Pressable>
-          </View>
-        )}
-
-        {/* ── Paired device — managed here, not hidden behind a menu ── */}
-        {!!offer && (
-          <View style={S.section}>
-            <Text style={S.sectionLabel}>Paired device</Text>
-
-            <View style={S.devCard}>
-              <View style={S.devHead}>
-                <View style={[S.devDot, { backgroundColor: dotColor }]} />
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={S.devName} numberOfLines={1}>{offer.deviceName}</Text>
-                  <Text style={S.devRole}>Windows host</Text>
-                </View>
-                <View style={[S.devPill, isConnected && S.devPillOn]}>
-                  <Text style={[S.devPillText, isConnected && S.devPillTextOn]}>
-                    {statusTitle(status)}
-                  </Text>
-                </View>
-              </View>
-
-              <View style={S.devRows}>
-                <View style={S.devRow}>
-                  <Text style={S.devKey}>Address</Text>
-                  <Text style={S.devVal} numberOfLines={1}>
-                    {lastHost ?? offer.host}:{offer.port}
-                  </Text>
-                </View>
-                <View style={S.devRow}>
-                  <Text style={S.devKey}>Clips received</Text>
-                  <Text style={S.devVal}>{received.length}</Text>
-                </View>
-                <View style={[S.devRow, S.devRowLast]}>
-                  <Text style={S.devKey}>Encryption</Text>
-                  <Text style={S.devVal}>XChaCha20-Poly1305</Text>
-                </View>
-              </View>
-
-              {confirmUnpair ? (
-                <View style={S.devConfirm}>
-                  <Text style={S.devConfirmText}>
-                    Disconnect from {offer.deviceName}? You&apos;ll need to scan a new code to
-                    pair again.
-                  </Text>
-                  <View style={S.devBtnRow}>
-                    <Pressable
-                      style={S.devBtnDanger}
-                      onPress={() => { setConfirmUnpair(false); unpair(); }}
-                    >
-                      <Text style={S.devBtnDangerText}>Disconnect</Text>
-                    </Pressable>
-                    <Pressable style={S.devBtn} onPress={() => setConfirmUnpair(false)}>
-                      <Text style={S.devBtnText}>Keep paired</Text>
-                    </Pressable>
-                  </View>
-                </View>
-              ) : (
-                <View style={S.devBtnRow}>
-                  <Pressable style={S.devBtn} onPress={startScanning}>
-                    <Text style={S.devBtnText}>Re-pair</Text>
-                  </Pressable>
-                  <Pressable style={S.devBtn} onPress={() => setConfirmUnpair(true)}>
-                    <Text style={[S.devBtnText, { color: C.danger }]}>Disconnect</Text>
-                  </Pressable>
-                </View>
+      <ScrollView key={tab} contentContainerStyle={S.scroll} showsVerticalScrollIndicator={false}>
+        {tab === 'home' && (
+          <>
+            <View style={S.header}>
+              <Text style={S.brand}>ClipLink</Text>
+              {!!updateBadge && (
+                <Pressable
+                  style={S.updateBadge}
+                  onPress={() => setTab('settings')}
+                  accessibilityRole="button"
+                  accessibilityLabel="Update available"
+                >
+                  {updateBadge.busy
+                    ? <ActivityIndicator size={12} color={C.text} />
+                    : <Text style={S.updateBadgeText}>{updateBadge.label}</Text>}
+                </Pressable>
               )}
             </View>
-          </View>
-        )}
 
-        {/* ── Received clips from PC ── */}
-        {received.length > 0 && (
-          <View style={S.section}>
-            <Text style={S.sectionLabel}>From your PC</Text>
-            {received.map((clip, i) => (
-              <Pressable
-                key={i}
-                style={S.clipRow}
-                onPress={() => clip.imageB64
-                  ? copyReceivedImage(clip.imageB64)
-                  : clip.filePath
-                    ? openFile(clip.filePath, clip.fileName ?? 'file')
-                    : copyReceived(clip.text)}
-              >
-                {clip.imageB64 ? (
-                  <Image
-                    source={{ uri: `data:image/png;base64,${clip.imageB64}` }}
-                    style={S.clipImage}
-                    resizeMode="contain"
+            {!offer ? (
+              <Welcome notice={notice} onScan={startScanning} />
+            ) : (
+              <>
+                <View style={S.card}>
+                  <View>
+                    <Text style={S.cardLabel}>Status</Text>
+                    <View style={S.statusRow}>
+                      <Text style={S.status} numberOfLines={1}>{statusTitle(status)}</Text>
+                      {status.state === 'connecting'
+                        ? <ActivityIndicator size="small" color={C.muted} />
+                        : <View style={[S.dot, { backgroundColor: isConnected ? C.green : C.danger }]} />}
+                    </View>
+                    <Text style={S.body}>{statusDetail(status, offer)}</Text>
+                    {!isConnected && waiting > 0 && (
+                      <Text style={S.waiting}>
+                        {waiting === 1 ? '1 copy is' : `${waiting} copies are`} waiting to send
+                      </Text>
+                    )}
+                  </View>
+
+                  {confirmUnpair ? (
+                    <>
+                      <Text style={S.confirm}>
+                        Disconnect from {offer.deviceName}? You&apos;ll need to scan a new code to
+                        pair again.
+                      </Text>
+                      <View style={S.btnRow}>
+                        <Button
+                          kind="danger"
+                          label="Disconnect"
+                          style={S.grow}
+                          onPress={() => { setConfirmUnpair(false); unpair(); }}
+                        />
+                        <Button
+                          kind="outline"
+                          label="Keep paired"
+                          style={S.grow}
+                          onPress={() => setConfirmUnpair(false)}
+                        />
+                      </View>
+                    </>
+                  ) : (
+                    <View style={S.actions}>
+                      <RoundAction
+                        icon={manualSent ? 'check' : 'send'}
+                        label={manualSent ? 'Sent' : 'Send copy'}
+                        onPress={sendClipboard}
+                      />
+                      <RoundAction
+                        icon="refresh"
+                        label="Reconnect"
+                        busy={status.state === 'connecting'}
+                        onPress={() => {
+                          client.current?.wake();
+                          if (isConnected) showToast('Already connected', 'info');
+                        }}
+                      />
+                      <RoundAction icon="scan" label="New code" onPress={startScanning} />
+                      <RoundAction icon="unlink" label="Disconnect" onPress={() => setConfirmUnpair(true)} />
+                    </View>
+                  )}
+                  {!!notice && <Text style={S.errorText}>{notice}</Text>}
+                </View>
+
+                <DeviceCard name={offer.deviceName} address={lastHost ?? offer.host} online={isConnected} />
+
+                <View style={S.section}>
+                  <SectionHead
+                    title="Recent"
+                    action={activity.length > RECENT ? 'View all' : undefined}
+                    onAction={() => setTab('history')}
                   />
-                ) : clip.fileName ? (
-                  <View style={S.fileRow}>
-                    <Text style={S.fileIcon}>📄</Text>
-                    <View style={{ flex: 1 }}>
-                      <Text style={S.clipText} numberOfLines={1}>{clip.fileName}</Text>
-                      <Text style={S.fileSub}>Tap to open</Text>
+                  <ActivityList
+                    items={activity.slice(0, RECENT)}
+                    onPress={reuse}
+                    empty="Nothing yet. Copy something on your PC to try it."
+                  />
+                </View>
+
+                {(!accessibilityEnabled || !notifListenerEnabled) && (
+                  <View style={S.section}>
+                    <SectionHead title="Optional" />
+                    <View style={S.card}>
+                      {!accessibilityEnabled && (
+                        <SetupRow
+                          title="Sync copies in the background"
+                          detail="Android blocks this on many phones. If it does nothing on yours, use Send to PC instead; see Settings."
+                          onPress={openAccessibilitySettings}
+                        />
+                      )}
+                      {!notifListenerEnabled && (
+                        <SetupRow
+                          title="Show notifications on your PC"
+                          detail="They cross your network unencrypted, so use this on networks you trust."
+                          onPress={openNotificationListenerSettings}
+                        />
+                      )}
                     </View>
                   </View>
-                ) : (
-                  <Text style={S.clipText} numberOfLines={2}>{clip.text}</Text>
                 )}
-                {!clip.fileName && (
-                  <View style={S.copyTag}>
-                    <Text style={S.copyTagText}>Re-copy</Text>
-                  </View>
-                )}
-              </Pressable>
-            ))}
-          </View>
+              </>
+            )}
+          </>
         )}
 
-        <View style={{ height: 24 }} />
+        {tab === 'history' && (
+          <>
+            <Text style={S.pageTitle}>History</Text>
+            {activity.length > 0 && (
+              <Pills options={DIRECTIONS} value={direction} onChange={setDirection} />
+            )}
+            <ActivityList
+              items={shown}
+              onPress={reuse}
+              empty={activity.length ? 'Nothing here yet.' : 'What you copy on either device shows up here.'}
+            />
+          </>
+        )}
+
+        {tab === 'settings' && (
+          <>
+            <Text style={S.pageTitle}>Settings</Text>
+            <SettingsScreen updater={updater} />
+          </>
+        )}
       </ScrollView>
-    </SafeAreaView>
+
+      <View style={[S.tabBar, { paddingBottom: insets.bottom }]} accessibilityRole="tablist">
+        {TABS.map(t => (
+          <Pressable
+            key={t.id}
+            style={S.tab}
+            onPress={() => setTab(t.id)}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: tab === t.id }}
+          >
+            <Icon name={t.icon} size={22} color={tab === t.id ? C.mint : C.muted} />
+            <Text style={[S.tabText, tab === t.id && S.tabTextOn]}>{t.label}</Text>
+          </Pressable>
+        ))}
+      </View>
+    </View>
+  );
+}
+
+/** Shown until a PC is paired. */
+function Welcome({ notice, onScan }: { notice: string; onScan: () => void }) {
+  return (
+    <View style={S.welcome}>
+      <View style={S.art} importantForAccessibility="no-hide-descendants">
+        <ArtCard label="Your PC" icon="laptop" gradient={DEEP_GRADIENT} style={S.artBack} />
+        <ArtCard label="Your phone" icon="phone" gradient={LIVE_GRADIENT} style={S.artFront} />
+      </View>
+      <Text style={S.headline}>Copy here.{'\n'}Paste there.</Text>
+      <Text style={S.lead}>
+        Open ClipLink on your PC, go to Devices, choose Pair device, then scan the code it shows.
+        Everything stays on your own network.
+      </Text>
+      {!!notice && <Text style={S.errorText}>{notice}</Text>}
+      <Button label="Scan pairing code" icon="arrow" onPress={onScan} />
+    </View>
+  );
+}
+
+function ArtCard({ label, icon, gradient, style }: {
+  label: string; icon: IconName; gradient: string; style: object;
+}) {
+  return (
+    <View style={[S.artCard, { experimental_backgroundImage: gradient }, style]}>
+      <Icon name={icon} size={28} color="#07201c" />
+      <Text style={S.artLabel}>{label}</Text>
+    </View>
+  );
+}
+
+function SetupRow({ title, detail, onPress }: { title: string; detail: string; onPress: () => void }) {
+  return (
+    <View style={S.setupRow}>
+      <View style={S.grow}>
+        <Text style={S.setupTitle}>{title}</Text>
+        <Text style={S.setupDetail}>{detail}</Text>
+      </View>
+      <Pressable
+        style={S.enable}
+        onPress={onPress}
+        accessibilityRole="button"
+        accessibilityLabel={`Enable: ${title}`}
+      >
+        <Text style={S.enableText}>Enable</Text>
+      </Pressable>
+    </View>
   );
 }
 
@@ -884,17 +865,17 @@ function badgeFor(phase: Updater['phase']): { label: string; busy: boolean } | n
 function statusTitle(status: Status): string {
   switch (status.state) {
     case 'connected': return 'Connected';
-    case 'connecting': return 'Connecting…';
-    case 'error': return 'Unreachable';
-    default: return 'Paired';
+    case 'connecting': return 'Connecting';
+    case 'error': return 'Not connected';
+    default: return 'Starting';
   }
 }
 
 function statusDetail(status: Status, offer: PairingOffer): string {
   switch (status.state) {
-    case 'connected': return `Syncing with ${status.deviceName}`;
-    case 'connecting': return `Trying ${status.host}…`;
-    case 'error': return status.message;
+    case 'connected': return `What you copy on ${offer.deviceName} appears here automatically.`;
+    case 'connecting': return `Looking for ${offer.deviceName} at ${status.host}`;
+    case 'error': return [status.message, status.detail].filter(Boolean).join(' ');
     default: return `Paired with ${offer.deviceName}`;
   }
 }
@@ -902,338 +883,69 @@ function statusDetail(status: Status, offer: PairingOffer): string {
 /* ── Styles ── */
 
 const S = StyleSheet.create({
-  safe: {
-    flex: 1,
-    backgroundColor: C.void,
-    paddingTop: RNStatusBar.currentHeight ?? 0,
-  },
-  scroll: {
-    padding: 18,
-    paddingTop: 24,
-    gap: 14,
-  },
+  root: { flex: 1, backgroundColor: C.void },
+  scroll: { padding: 18, paddingBottom: 32, gap: 24, flexGrow: 1 },
+  grow: { flex: 1 },
 
-  /* Toast */
   toast: {
-    position: 'absolute',
-    top: (RNStatusBar.currentHeight ?? 0) + 10,
-    left: 16,
-    right: 16,
-    zIndex: 100,
-    backgroundColor: '#132018',
-    borderRadius: 10,
-    paddingVertical: 10,
-    paddingHorizontal: 16,
-    borderWidth: 1,
-    borderColor: C.green,
-    elevation: 8,
+    position: 'absolute', left: 18, right: 18, zIndex: 100, elevation: 8,
+    backgroundColor: C.raised, borderRadius: 12, borderWidth: 1, borderColor: C.edge, padding: 14,
   },
-  toastError: { backgroundColor: '#2a1a1a', borderColor: C.danger },
-  toastInfo: { backgroundColor: '#0f2e18', borderColor: C.accentLt },
-  toastText: { color: C.text, fontSize: 13, fontWeight: '600', textAlign: 'center' },
+  toastError: { backgroundColor: C.dangerBg },
+  toastText: { fontSize: 14, fontWeight: '500', textAlign: 'center' },
 
-  /* Header */
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    marginBottom: 2,
-  },
-  logoWrap: {
-    width: 42,
-    height: 42,
-    borderRadius: 13,
-    backgroundColor: '#0d2618',
-    alignItems: 'center',
-    justifyContent: 'center',
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: 'rgba(34,197,94,0.22)',
-  },
-  logo: { width: 32, height: 32 },
-  brand: { color: C.text, fontSize: 22, fontWeight: '700', letterSpacing: -0.3 },
-  tagline: { color: C.muted, fontSize: 12, marginTop: 1 },
-
-  /* Update badge in header */
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 40 },
+  brand: { fontSize: 22, fontWeight: '600', letterSpacing: -0.4 },
   updateBadge: {
-    backgroundColor: C.accent,
-    borderRadius: 20,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    minWidth: 38,
-    alignItems: 'center',
-    justifyContent: 'center',
+    borderWidth: 1, borderColor: C.edge, borderRadius: 12, minHeight: 40, minWidth: 44,
+    paddingHorizontal: 14, alignItems: 'center', justifyContent: 'center',
   },
-  updateBadgeDl: { opacity: 0.7 },
-  updateBadgeText: { color: '#fff', fontSize: 11, fontWeight: '700' },
+  updateBadgeText: { fontSize: 14, fontWeight: '500' },
+  pageTitle: { fontSize: 30, fontWeight: '600', letterSpacing: -0.6, marginTop: 4 },
 
-  /* Settings entry point */
-  gear: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: C.edgeBright,
-  },
-  gearText: { color: C.muted, fontSize: 15, lineHeight: 18 },
+  card: { borderRadius: 16, borderWidth: 1, borderColor: C.edge, padding: 18, gap: 20 },
+  cardLabel: { fontSize: 16, fontWeight: '500' },
+  statusRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 2, marginBottom: 6 },
+  status: { flexShrink: 1, fontSize: 30, fontWeight: '500', letterSpacing: -0.6 },
+  dot: { width: 10, height: 10, borderRadius: 5 },
+  body: { color: C.muted, fontSize: 14, lineHeight: 20 },
+  confirm: { fontSize: 14, lineHeight: 20 },
+  waiting: { color: C.amber, fontSize: 14, fontWeight: '500', marginTop: 8 },
+  actions: { flexDirection: 'row', gap: 4 },
+  btnRow: { flexDirection: 'row', gap: 10 },
+  errorText: { color: C.danger, fontSize: 14, lineHeight: 20 },
+  section: { gap: 10 },
 
-  /* Hero status card */
-  heroCard: {
-    backgroundColor: C.card,
-    borderRadius: 18,
-    borderWidth: 1,
-    borderColor: C.edge,
-    padding: 20,
-    gap: 12,
-  },
-  heroCardConnected: {
-    borderColor: 'rgba(74,222,128,0.28)',
-    backgroundColor: '#132018',
-  },
-  heroTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  heroDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-  },
-  heroStatus: {
-    color: C.text,
-    fontSize: 18,
-    fontWeight: '700',
-    flex: 1,
-    letterSpacing: -0.2,
-  },
-  heroSub: {
-    color: C.muted,
-    fontSize: 13,
-    lineHeight: 20,
-  },
+  setupRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
+  setupTitle: { fontSize: 15, fontWeight: '500' },
+  setupDetail: { color: C.muted, fontSize: 13, lineHeight: 18, marginTop: 3 },
+  enable: { backgroundColor: C.mint, borderRadius: 22, minHeight: 44, paddingHorizontal: 18, justifyContent: 'center' },
+  enableText: { color: C.onMint, fontSize: 14, fontWeight: '600' },
 
-  /* Primary button (pairing / send) */
-  primary: {
-    backgroundColor: C.accent,
-    borderRadius: 12,
-    paddingVertical: 14,
-    alignItems: 'center',
-    marginTop: 2,
-  },
-  primaryText: { color: '#fff', fontWeight: '700', fontSize: 15 },
-  primaryDone: {
-    backgroundColor: '#153824',
-    borderWidth: 1,
-    borderColor: C.green,
-  },
+  tabBar: { flexDirection: 'row', borderTopWidth: 1, borderTopColor: C.edge, backgroundColor: C.void },
+  tab: { flex: 1, height: 60, alignItems: 'center', justifyContent: 'center', gap: 4 },
+  tabText: { color: C.muted, fontSize: 12, fontWeight: '500' },
+  tabTextOn: { color: C.mint },
 
-  /* Paired-device card — rename/disconnect live here, not in a menu */
-  devCard: {
-    backgroundColor: C.card,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: C.edge,
-    padding: 16,
-    gap: 14,
-  },
-  devHead: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  devDot: { width: 8, height: 8, borderRadius: 4 },
-  devName: { color: C.text, fontSize: 15, fontWeight: '700', letterSpacing: -0.2 },
-  devRole: { color: C.faint, fontSize: 11.5, marginTop: 1 },
-  devPill: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-    backgroundColor: C.cardAlt,
-    borderWidth: 1,
-    borderColor: C.edge,
-  },
-  devPillOn: { backgroundColor: C.greenBg, borderColor: 'rgba(74,222,128,0.3)' },
-  devPillText: { color: C.muted, fontSize: 11, fontWeight: '700' },
-  devPillTextOn: { color: C.green },
-
-  devRows: {
-    backgroundColor: C.input,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: C.edge,
-  },
-  devRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  welcome: { flex: 1, justifyContent: 'flex-end', gap: 16 },
+  art: { flexGrow: 1, flexShrink: 1, minHeight: 300, marginHorizontal: -18, overflow: 'hidden' },
+  artCard: {
+    position: 'absolute', width: 290, height: 178, borderRadius: 18, padding: 18,
     justifyContent: 'space-between',
-    gap: 12,
-    paddingVertical: 9,
-    paddingHorizontal: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: C.edge,
   },
-  devRowLast: { borderBottomWidth: 0 },
-  devKey: { color: C.muted, fontSize: 12.5 },
-  devVal: { color: C.text, fontSize: 12.5, fontWeight: '600', flexShrink: 1 },
-
-  devBtnRow: { flexDirection: 'row', gap: 8 },
-  devBtn: {
-    flex: 1,
-    paddingVertical: 11,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: C.edgeBright,
-    alignItems: 'center',
-  },
-  devBtnText: { color: C.text, fontSize: 13.5, fontWeight: '600' },
-  devBtnDanger: {
-    flex: 1,
-    paddingVertical: 11,
-    borderRadius: 10,
-    backgroundColor: 'rgba(255,107,107,0.14)',
-    borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.35)',
-    alignItems: 'center',
-  },
-  devBtnDangerText: { color: '#ff8f8f', fontSize: 13.5, fontWeight: '700' },
-  devConfirm: { gap: 12 },
-  devConfirmText: { color: C.muted, fontSize: 12.5, lineHeight: 18 },
-
-  /* Ghost button */
-  ghost: {
-    borderColor: C.edgeBright,
-    borderWidth: 1,
-    borderRadius: 12,
-    paddingVertical: 13,
-    alignItems: 'center',
-  },
-  ghostText: { color: C.muted, fontWeight: '600', fontSize: 14 },
-
-  /* Hint / error */
-  hintBox: {
-    backgroundColor: 'rgba(255,107,107,0.07)',
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: 'rgba(255,107,107,0.18)',
-    padding: 10,
-  },
-  hintText: { color: '#ffb3a0', fontSize: 12, lineHeight: 18 },
-  errorText: { color: C.danger, fontSize: 13 },
-
-  /* Received clips section */
-  section: { gap: 8 },
-  sectionLabel: {
-    color: C.muted,
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-    textTransform: 'uppercase',
-    marginBottom: 2,
-  },
-  clipRow: {
-    backgroundColor: C.card,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: C.edge,
-    padding: 14,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-  clipText: {
-    flex: 1,
-    color: C.text,
-    fontSize: 13,
-    lineHeight: 19,
-  },
-  clipImage: {
-    flex: 1,
-    height: 120,
-    borderRadius: 6,
-    backgroundColor: '#0d1f16',
-  },
-  fileRow: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  fileIcon: {
-    fontSize: 28,
-  },
-  fileSub: {
-    color: C.muted,
-    fontSize: 11,
-    marginTop: 2,
-  },
-  copyTag: {
-    backgroundColor: 'rgba(34,197,94,0.15)',
-    borderRadius: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderWidth: 1,
-    borderColor: 'rgba(34,197,94,0.28)',
-  },
-  copyTagText: { color: C.accentLt, fontSize: 12, fontWeight: '600' },
-
-  /* Accessibility service nudge banner */
-  accessBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#0f2535',
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: 'rgba(56,189,248,0.25)',
-    padding: 14,
-  },
-  accessTitle: {
-    color: C.text,
-    fontSize: 13.5,
-    fontWeight: '700',
-  },
-  accessSub: {
-    color: C.muted,
-    fontSize: 12,
-    lineHeight: 17,
-  },
-  accessBtn: {
-    backgroundColor: 'rgba(56,189,248,0.15)',
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: 'rgba(56,189,248,0.35)',
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-  },
-  accessBtnText: {
-    color: '#7dd3fc',
-    fontSize: 13,
-    fontWeight: '700',
-  },
-  notifBanner: {
-    backgroundColor: '#1a1030',
-    borderColor: 'rgba(167,139,250,0.25)',
-  },
-  notifBtn: {
-    backgroundColor: 'rgba(167,139,250,0.15)',
-    borderColor: 'rgba(167,139,250,0.35)',
-  },
+  artFront: { top: 34, right: -26, transform: [{ rotate: '-14deg' }] },
+  artBack: { top: 142, left: -30, paddingLeft: 52, transform: [{ rotate: '9deg' }] },
+  artLabel: { color: '#07201c', fontSize: 17, fontWeight: '600' },
+  headline: { fontSize: 40, lineHeight: 44, fontWeight: '600', letterSpacing: -1 },
+  lead: { color: C.muted, fontSize: 15, lineHeight: 22, marginBottom: 6 },
 
   /* Scanner */
   scanRoot: { flex: 1, backgroundColor: '#000' },
   scanDim: { ...StyleSheet.absoluteFill, backgroundColor: 'rgba(0,0,0,0.55)' },
   reticle: {
-    position: 'absolute',
-    top: '26%', left: '12%', width: '76%', aspectRatio: 1,
-    borderRadius: 24, borderWidth: 2.5, borderColor: C.accentLt,
-    shadowColor: C.accentLt, shadowOpacity: 0.5, shadowRadius: 12,
+    position: 'absolute', top: '26%', left: '12%', width: '76%', aspectRatio: 1,
+    borderRadius: 24, borderWidth: 2.5, borderColor: C.mint,
   },
-  scanOverlay: {
-    position: 'absolute', left: 0, right: 0, bottom: 0,
-    padding: 28, gap: 12,
-  },
-  scanHint: { color: '#fff', fontSize: 16, fontWeight: '700', textAlign: 'center' },
+  scanOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, padding: 28, gap: 14 },
+  scanHint: { fontSize: 17, fontWeight: '600', textAlign: 'center' },
 });

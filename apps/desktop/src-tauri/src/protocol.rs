@@ -6,9 +6,13 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_PORT: u16 = 47123;
 pub const MAX_TEXT_PAYLOAD_BYTES: usize = 1024 * 1024;
-pub const MAX_IMAGE_PAYLOAD_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_IMAGE_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_FILE_CHUNK_BYTES: usize = 256 * 1024;
 pub const PAIRING_TTL_SECS: u64 = 300;
+/// A phone pings every 20 s; silence this long means the socket is dead.
+pub const IDLE_TIMEOUT_SECS: u64 = 75;
+/// Advertised in the handshake by peers that acknowledge every clip.
+pub const FEATURE_CLIP_ACK: &str = "clip-ack";
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +38,8 @@ pub struct Hello {
     pub device_id: String,
     pub device_name: String,
     pub public_key: String,
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -47,6 +53,7 @@ pub struct HelloAck {
     /// Current host list — sent on every handshake so reconnecting phones
     /// always update their IP cache even if the PC's address changed.
     pub hosts: Vec<String>,
+    pub features: Vec<&'static str>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -60,6 +67,16 @@ pub struct Clip {
     pub hash: String,
     pub sent_at: u64,
     pub payload: String,
+    /// Set when this is a late delivery of something copied while the peer was
+    /// away, so it must not overwrite a newer local copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
+}
+
+/// Confirms a clip arrived. Until it does, the sender keeps the clip queued.
+#[derive(Deserialize)]
+pub struct ClipAck {
+    pub id: String,
 }
 
 /// An inbound frame.
@@ -68,6 +85,7 @@ pub struct Clip {
 pub enum Inbound {
     Hello(Hello),
     Clip(Clip),
+    ClipAck(ClipAck),
     Ping,
     FileStart(FileStart),
     FileChunk(FileChunk),

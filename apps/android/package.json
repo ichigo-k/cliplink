@@ -10,7 +10,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@react-native-community/netinfo": "^11.4.1",
     "@cliplink/protocol": "*",
     "@react-native-community/netinfo": "^11.4.1",
     "expo": "^57.0.0",
@@ -27,7 +26,8 @@
     "react": "19.2.3",
     "react-native": "0.86.2",
     "react-native-background-actions": "^4.1.0",
-    "react-native-get-random-values": "^1.11.0"
+    "react-native-get-random-values": "^1.11.0",
+    "react-native-safe-area-context": "~5.7.0"
   },
   "devDependencies": {
     "@types/react": "^19.0.0",

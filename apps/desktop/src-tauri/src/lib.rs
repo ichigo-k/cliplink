@@ -10,12 +10,13 @@ use protocol::{PairingOffer, DEFAULT_PORT, PROTOCOL_VERSION};
 use serde::Serialize;
 use server::{
     now, InboundClip, InboundFile, OutgoingClip, OutgoingFile, OutgoingMessage, ServerState,
+    SyncStatus,
 };
 use settings::{HistoryStore, Settings};
 use std::{
     net::{IpAddr, Ipv4Addr, UdpSocket},
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -28,6 +29,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 const MAIN: &str = "main";
 const OVERLAY: &str = "overlay";
+/// The phone holds a whole file in memory while it arrives.
+const MAX_SEND_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -336,6 +339,7 @@ fn set_history_limit(state: State<'_, App>, limit: usize) -> Result<(), String> 
     if let Ok(mut history) = state.history.lock() {
         history.truncate(clamped);
     }
+    persist_history(&state);
     Ok(())
 }
 
@@ -367,7 +371,17 @@ fn dismiss_phone_notification(state: State<'_, App>, key: String) -> Result<(), 
 /// `path` is the absolute path on the PC's filesystem.
 #[tauri::command]
 fn send_file(state: State<'_, App>, path: String) -> Result<(), String> {
+    if state.server.sync_status().online.is_empty() {
+        return Err("Your phone is not connected, so the file was not sent.".into());
+    }
     let p = std::path::Path::new(&path);
+    let size = std::fs::metadata(p).map_err(|e| format!("Cannot read file: {e}"))?;
+    if !size.is_file() {
+        return Err("Folders cannot be sent. Zip it first.".into());
+    }
+    if size.len() > MAX_SEND_FILE_BYTES {
+        return Err("Files over 50 MB are too large to send.".into());
+    }
     let file_name = p
         .file_name()
         .ok_or("invalid path")?
@@ -410,6 +424,7 @@ fn unpair_device(
     s.save(&state.server.settings_dir)
         .map_err(|e| e.to_string())?;
     drop(s);
+    state.server.forget_device(&device_id);
     let _ = app.emit("device_unpaired", &device_id);
     Ok(())
 }
@@ -451,42 +466,52 @@ fn get_history(app: State<'_, App>) -> Vec<ClipEntry> {
 }
 
 #[tauri::command]
-fn copy_to_clipboard(app: State<'_, App>, text: String) -> Result<(), String> {
-    clipboard::apply_text(&text, &app.suppressor)?;
-    let _ = app
-        .server
-        .outgoing
-        .send(OutgoingMessage::Clip(OutgoingClip {
-            id: uuid_v4(),
-            origin: app.server.device_id.clone(),
-            content_type: "text/plain".into(),
-            text,
-            image_png: None,
-            sent_at: now(),
-        }));
+fn get_sync_status(app: State<'_, App>) -> SyncStatus {
+    app.server.sync_status()
+}
+
+/// Puts a history entry, text or image, back on the clipboard and syncs it.
+#[tauri::command]
+fn copy_entry(app: State<'_, App>, id: String) -> Result<(), String> {
+    let entry = app
+        .history
+        .lock()
+        .map_err(|_| "history unavailable")?
+        .iter()
+        .find(|e| e.id == id)
+        .cloned()
+        .ok_or("That item is no longer in the history.")?;
+
+    let (content_type, image_png) = match clipboard::data_url_to_bytes(&entry.image_data_url) {
+        Some(bytes) => {
+            clipboard::apply_image(&bytes, &app.suppressor)?;
+            ("image/png", Some(Arc::new(bytes)))
+        }
+        None => {
+            clipboard::apply_text(&entry.text, &app.suppressor)?;
+            ("text/plain", None)
+        }
+    };
+    app.server.publish_clip(OutgoingClip {
+        id: uuid_v4(),
+        origin: app.server.device_id.clone(),
+        content_type: content_type.into(),
+        text: entry.text,
+        image_png,
+        sent_at: now(),
+    });
     Ok(())
 }
 
 /// Called from the overlay — writes to clipboard, hides the window, then
-/// simulates Ctrl+V so the text pastes straight into the previously active app.
+/// simulates Ctrl+V so the clip pastes straight into the previously active app.
 #[tauri::command]
-fn paste_from_overlay(
+fn paste_entry(
     app_handle: tauri::AppHandle,
     state: State<'_, App>,
-    text: String,
+    id: String,
 ) -> Result<(), String> {
-    clipboard::apply_text(&text, &state.suppressor)?;
-    let _ = state
-        .server
-        .outgoing
-        .send(OutgoingMessage::Clip(OutgoingClip {
-            id: uuid_v4(),
-            origin: state.server.device_id.clone(),
-            content_type: "text/plain".into(),
-            text,
-            image_png: None,
-            sent_at: now(),
-        }));
+    copy_entry(state, id)?;
     if let Some(win) = app_handle.get_webview_window(OVERLAY) {
         let _ = win.hide();
     }
@@ -540,6 +565,27 @@ fn delete_entry(state: State<'_, App>, id: String) -> Result<(), String> {
     }
     persist_history(&state);
     Ok(())
+}
+
+/// A path in `dir` for a file named by the phone. Only the last component of
+/// the name is used, so it cannot point elsewhere, and nothing is overwritten.
+fn unused_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let name = name.rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    let name = match name {
+        "" | "." | ".." => "file",
+        name => name,
+    };
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut path = dir.join(name);
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    path
 }
 
 fn uuid_v4() -> String {
@@ -644,8 +690,9 @@ pub fn run() {
             unpair_device,
             rename_device,
             get_history,
-            copy_to_clipboard,
-            paste_from_overlay,
+            get_sync_status,
+            copy_entry,
+            paste_entry,
             send_file,
             open_path,
             dismiss_phone_notification,
@@ -665,6 +712,15 @@ pub fn run() {
                 settings_dir.clone(),
                 Arc::new(candidate_hosts),
             ));
+
+            let status_handle = app.handle().clone();
+            let status_server = Arc::downgrade(&server);
+            let _ = server.on_status_change.set(Box::new(move || {
+                if let Some(server) = status_server.upgrade() {
+                    let _ = status_handle.emit("sync_status", server.sync_status());
+                }
+            }));
+            discovery::answer_probes(&server.device_id, DEFAULT_PORT);
 
             // Load persisted clipboard history from disk
             let history_store = HistoryStore::new(&settings_dir);
@@ -692,37 +748,36 @@ pub fn run() {
             server::start(
                 Arc::clone(&server),
                 move |clip: InboundClip| {
-                    let is_image = clip.content_type.starts_with("image/");
                     let is_html = clip.content_type == "text/html";
 
-                    if is_image {
-                        if let Some(ref png) = clip.image_png {
-                            if let Err(e) = clipboard::apply_image(png, &inbound_suppressor) {
-                                eprintln!("ClipLink: {e}");
-                                return;
-                            }
-                        }
-                    } else if is_html {
-                        if let Err(e) =
+                    // A late delivery must not replace something copied here
+                    // since; it still goes in the history.
+                    let stale = clip.replayed
+                        && clip.sent_at < inbound_state.last_local_copy.load(Ordering::Relaxed);
+                    if !stale {
+                        let applied = if let Some(ref image) = clip.image_png {
+                            clipboard::apply_image(image, &inbound_suppressor)
+                        } else if is_html {
                             clipboard::apply_html(&clip.text, &clip.plain, &inbound_suppressor)
-                        {
+                        } else {
+                            clipboard::apply_text(&clip.text, &inbound_suppressor)
+                        };
+                        // Keep going: the history entry is the only copy left.
+                        if let Err(e) = applied {
                             eprintln!("ClipLink: {e}");
-                            return;
                         }
-                    } else {
-                        // Check if it's a URL — open in browser automatically
-                        let text = clip.text.trim();
-                        let is_url = text.starts_with("http://") || text.starts_with("https://");
-                        if is_url {
-                            let url = text.to_string();
-                            std::thread::spawn(move || {
-                                let _ = open::that(&url);
-                            });
-                        }
-                        if let Err(e) = clipboard::apply_text(&clip.text, &inbound_suppressor) {
-                            eprintln!("ClipLink: {e}");
-                            return;
-                        }
+                    }
+
+                    // Open a link in the browser, but never a backlog of them.
+                    let url = clip.text.trim();
+                    if !clip.replayed
+                        && !is_html
+                        && (url.starts_with("http://") || url.starts_with("https://"))
+                    {
+                        let url = url.to_string();
+                        std::thread::spawn(move || {
+                            let _ = open::that(&url);
+                        });
                     }
 
                     let device_name = inbound_state
@@ -771,7 +826,7 @@ pub fn run() {
                     let downloads = dirs_next::download_dir()
                         .or_else(dirs_next::home_dir)
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    let dest = downloads.join(&file.file_name);
+                    let dest = unused_path(&downloads, &file.file_name);
                     if let Err(e) = std::fs::write(&dest, &file.data) {
                         eprintln!("ClipLink: could not save file {}: {e}", file.file_name);
                         return;
@@ -844,21 +899,22 @@ pub fn run() {
                     pinned: false,
                 };
 
-                let _ = outbound_state
-                    .outgoing
-                    .send(OutgoingMessage::Clip(OutgoingClip {
-                        id,
-                        origin: outbound_state.device_id.clone(),
-                        content_type: content_type.clone(),
-                        text,
-                        image_png,
-                        sent_at: now(),
-                    }));
-
                 if let Some(state) = handle.try_state::<App>() {
                     state.record(entry.clone());
                 }
                 let _ = handle.emit("clip", entry);
+
+                let synced = outbound_state.publish_clip(OutgoingClip {
+                    id: id.clone(),
+                    origin: outbound_state.device_id.clone(),
+                    content_type,
+                    text,
+                    image_png: image_png.map(Arc::new),
+                    sent_at: now(),
+                });
+                if !synced {
+                    let _ = handle.emit("clip_too_large", id);
+                }
             });
 
             app.manage(App {
@@ -930,4 +986,18 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running ClipLink");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unused_path;
+
+    #[test]
+    fn received_file_names_stay_in_the_folder() {
+        let dir = std::env::temp_dir().join("cliplink-no-such-dir");
+        assert_eq!(unused_path(&dir, "a.txt"), dir.join("a.txt"));
+        assert_eq!(unused_path(&dir, "../../evil.bat"), dir.join("evil.bat"));
+        assert_eq!(unused_path(&dir, "C:\\x\\evil.bat"), dir.join("evil.bat"));
+        assert_eq!(unused_path(&dir, ".."), dir.join("file"));
+    }
 }

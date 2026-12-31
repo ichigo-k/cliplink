@@ -2,11 +2,14 @@ export const PROTOCOL_VERSION = 1;
 export const DEFAULT_PORT = 47123;
 export const SYNC_PATH = '/v1/sync';
 export const MAX_TEXT_PAYLOAD_BYTES = 1024 * 1024;         // 1 MB
-export const MAX_IMAGE_PAYLOAD_BYTES = 5 * 1024 * 1024;    // 5 MB
+export const MAX_IMAGE_PAYLOAD_BYTES = 10 * 1024 * 1024;   // 10 MB
 export const MAX_FILE_CHUNK_BYTES = 256 * 1024;            // 256 KB per chunk
 export const MAX_PAYLOAD_BYTES = MAX_IMAGE_PAYLOAD_BYTES;
 export const HEARTBEAT_INTERVAL_MS = 20_000;
 export const IDLE_TIMEOUT_MS = 60_000;
+
+/** Advertised in the handshake by peers that acknowledge every clip. */
+export const FEATURE_CLIP_ACK = 'clip-ack';
 
 export type ErrorCode =
   | 'nonce_expired'
@@ -45,6 +48,7 @@ export type Hello = {
   deviceId: string;
   deviceName: string;
   publicKey: string;
+  features?: string[];
 };
 
 export type HelloAck = {
@@ -52,6 +56,8 @@ export type HelloAck = {
   deviceId: string;
   deviceName: string;
   publicKey: string;
+  hosts?: string[];
+  features?: string[];
 };
 
 export type Clip = {
@@ -62,7 +68,12 @@ export type Clip = {
   hash: string;
   sentAt: number;
   payload: string;
+  /** A late delivery: must not overwrite something copied locally since. */
+  replayed?: boolean;
 };
+
+/** Confirms a clip arrived. Until then the sender keeps it queued. */
+export type ClipAck = { type: 'clip-ack'; id: string };
 
 export type Ping = { type: 'ping' };
 export type ProtocolError = { type: 'error'; code: ErrorCode; message: string };
@@ -114,7 +125,7 @@ export type NotificationDismiss = {
   key: string;
 };
 
-export type Message = Hello | HelloAck | Clip | Ping | ProtocolError | FileStart | FileChunk | FileAck | NotificationMsg | NotificationDismiss;
+export type Message = Hello | HelloAck | Clip | ClipAck | Ping | ProtocolError | FileStart | FileChunk | FileAck | NotificationMsg | NotificationDismiss;
 
 /**
  * Validates a scanned QR payload. Returns the offer, or a reason it was

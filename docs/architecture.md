@@ -23,18 +23,32 @@ screen from pairing an hour later.
 The two directions are not symmetric, and this is a platform constraint rather
 than a design choice.
 
-**PC → phone is automatic.** A background thread polls the Windows clipboard
-every 500 ms and pushes changes to every connected phone.
+**PC → phone is automatic.** A background thread checks the Windows clipboard
+sequence number every 250 ms and pushes changes to every paired phone.
 
-**Phone → PC needs a tap.** Since Android 10, an app can only read the clipboard
-while it holds input focus; `getPrimaryClip()` returns null from the background.
-Google closed this deliberately to stop clipboard-sniffing apps. So the phone
-sends on an explicit user action — a button in the app, and (planned) a share
-sheet target and Quick Settings tile.
+**Phone → PC is automatic only while ClipLink is open.** Since Android 10, an
+app can only read the clipboard while it holds input focus. Outside the app the
+phone sends on an explicit action: "Send to PC" in the text selection menu, the
+Quick Settings tile, or the share sheet. The optional accessibility service
+tries to catch background copies, but many Android versions block it.
 
-The alternatives were rejected: an accessibility service works but is routinely
-refused a Play Store listing, and the ADB `READ_CLIPBOARD_IN_BACKGROUND` grant
-does not survive on every ROM.
+The ADB `READ_CLIPBOARD_IN_BACKGROUND` grant was rejected because it does not
+survive on every ROM.
+
+## Finding the PC again
+
+The address in the QR code goes stale whenever the PC changes network. The phone
+tries the last address that worked, the one from the QR code, and whatever
+answers a UDP broadcast on port 47123, and repeats until one connects. It checks
+the PC's public key against the one it paired with, so another machine at the
+same address is refused.
+
+## Delivery
+
+Clips carry an ID and stay queued on the sender until the other side confirms
+them, so copies made while the link is down arrive when it returns. A repeated
+ID is confirmed but not applied twice. The queues are in memory: closing either
+app drops what was still waiting there.
 
 ## Loop prevention
 
@@ -50,7 +64,7 @@ Rule 2 carries the weight. Rule 1 alone breaks as soon as a user re-copies the
 same text by hand — which must sync, and does, because the suppression entry is
 consumed on first use.
 
-## Not built yet
+## Limits
 
-File transfer, clipboard images, and Bluetooth-assisted discovery. Text sync is
-the whole of the current scope.
+Images on the clipboard are capped at 10 MB. Mirrored notifications are sent
+unencrypted. Bluetooth-assisted discovery is not built.

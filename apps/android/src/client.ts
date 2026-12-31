@@ -1,9 +1,15 @@
 import { generateIdentity, hashHex, open, openBytes, seal, sealBytes, sessionKey, type Identity } from '@cliplink/crypto';
-import { candidateHosts, HEARTBEAT_INTERVAL_MS, socketUrlFor, type PairingOffer } from '@cliplink/protocol';
+import { candidateHosts, FEATURE_CLIP_ACK, HEARTBEAT_INTERVAL_MS, socketUrlFor, type PairingOffer } from '@cliplink/protocol';
 import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
+import { discoverHosts } from './discovery';
 
 type InboundFrame = {
   type?: string;
+  id?: string;
+  code?: string;
+  sentAt?: number;
+  replayed?: boolean;
+  features?: string[];
   publicKey?: string;
   deviceName?: string;
   message?: string;
@@ -30,29 +36,57 @@ export type Status =
   | { state: 'connected'; deviceName: string }
   | { state: 'error'; message: string; detail?: string };
 
+export type ClipMeta = {
+  /** Copied on the PC, in Unix seconds. */
+  sentAt: number;
+  /** Delivered late, because the phone was away when it was copied. */
+  replayed: boolean;
+};
+
 export type ClientEvents = {
   onStatus: (status: Status) => void;
-  onClip: (text: string) => void;
-  onImageClip: (pngBase64: string) => void;
+  /** An address the PC just answered on. */
+  onHost: (host: string) => void;
+  onClip: (text: string, meta: ClipMeta) => void;
+  onImageClip: (png: Uint8Array, meta: ClipMeta) => void;
+  /** How many copies are still waiting to reach the PC. */
+  onQueueChange: (waiting: number) => void;
   onFileStart: (transferId: string, fileName: string, totalChunks: number, mimeType: string) => void;
   onFileChunk: (transferId: string, chunkIndex: number, totalChunks: number, data: Uint8Array) => void;
   onFileComplete: (transferId: string) => void;
   onNotificationDismiss: (key: string) => void;
 };
 
-// Reconnect delay backs off: 3s → 6s → 12s → capped at 30s
-const BASE_RECONNECT_MS = 3_000;
+type OutboxClip = { id: string; sentAt: number; contentType: string; data: string | Uint8Array };
+
+// Reconnect delay backs off: 2s → 4s → 8s → capped at 30s
+const BASE_RECONNECT_MS = 2_000;
 const MAX_RECONNECT_MS = 30_000;
+/** A PC on the same network answers in milliseconds; do not wait on a dead IP. */
+const CONNECT_TIMEOUT_MS = 4_000;
+/**
+ * Heartbeats that may go unanswered before the link counts as dead. Counted
+ * rather than timed: encrypting a large image or a phone that dozed stalls the
+ * clock without anything being wrong with the connection.
+ */
+const MAX_MISSED_PINGS = 2;
+const PROBE_TIMEOUT_MS = 4_000;
+const MAX_OUTBOX_CLIPS = 20;
+const MAX_OUTBOX_BYTES = 30 * 1024 * 1024;
+const MAX_RECENT_IDS = 64;
+const FILE_CHUNK_BYTES = 256 * 1024;
+/** Android's socket closes itself with 16 MB unsent, so files pause well short. */
+const CHUNKS_PER_BATCH = 12;
 
 /**
  * Talks to the desktop over the LAN.
  *
- * Reconnection strategy:
- * 1. Try `lastHost` first — the address that worked last time.
- * 2. Walk all candidate IPs from the pairing offer.
- * 3. mDNS/DNS-SD discovery resolves the PC by service name when IPs change.
- * 4. On network change (Wi-Fi switch), reset backoff and retry immediately.
- * 5. Exponential back-off between attempts, capped at 30 s.
+ * Connecting: each round asks the network where the PC is now, then tries that
+ * address, the last one that worked, and those from the pairing code. A round
+ * that fails is retried with back-off, or at once when the network changes.
+ *
+ * Sending: clips wait in an outbox until the PC confirms them, so a copy made
+ * while the connection is down, or dying unnoticed, still arrives.
  */
 export class SyncClient {
   private socket: WebSocket | null = null;
@@ -60,190 +94,232 @@ export class SyncClient {
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private reconnect: ReturnType<typeof setTimeout> | null = null;
   private netInfoUnsub: (() => void) | null = null;
-  private closedByUs = false;
-  private deviceId = '';
-  private hosts: string[] = [];
-  private hostIndex = 0;
+  private closed = false;
+  private readonly deviceId: string;
+  /** Addresses the PC reported on the last handshake. */
+  private reportedHosts: string[] = [];
   private everConnected = false;
   private reconnectDelay = BASE_RECONNECT_MS;
   private lastNetworkId: string | null = null;
+  private lastInbound = 0;
+  private missedPings = 0;
+  /** Bumped to abandon a connection round that is still in progress. */
+  private round = 0;
+  private outbox: OutboxClip[] = [];
+  private pcAcksClips = false;
+  private recentIds: string[] = [];
+  private clipCounter = 0;
+  private pongWaiters: (() => void)[] = [];
 
   constructor(
     private readonly offer: PairingOffer,
     private readonly identity: Identity,
     private readonly deviceName: string,
     private readonly events: ClientEvents,
-    /** Last known working IP — try this first to avoid scanning all IPs. */
-    private readonly lastHost?: string,
+    /** Last known working IP. */
+    private lastHost?: string,
   ) {
     this.deviceId = `android-${hashHex(identity.publicKeyB64).slice(0, 8)}`;
-    this.buildHostList();
   }
 
-  private buildHostList(discoveredHost?: string): void {
-    const base = candidateHosts(this.offer);
-    const extra: string[] = [];
-
-    // Prepend any freshly-discovered mDNS host so it's tried first.
-    if (discoveredHost && !base.includes(discoveredHost)) {
-      extra.push(discoveredHost);
-    }
-    // Then lastHost, then the rest of the offer's candidates.
-    if (this.lastHost && !base.includes(this.lastHost) && this.lastHost !== discoveredHost) {
-      extra.push(this.lastHost);
-    } else if (this.lastHost && this.lastHost !== discoveredHost) {
-      // Move lastHost to the front within the base list.
-      const without = base.filter(h => h !== this.lastHost);
-      this.hosts = [...extra, this.lastHost, ...without];
-      return;
-    }
-    this.hosts = [...extra, ...base];
-  }
-
-  private get host(): string {
-    return this.hosts[this.hostIndex] ?? this.offer.host;
+  get connected(): boolean {
+    return this.key !== null && this.socket?.readyState === WebSocket.OPEN;
   }
 
   connect(): void {
-    this.closedByUs = false;
-    this.hostIndex = 0;
-    this.subscribeToNetworkChanges();
-    this.attemptConnect();
+    this.closed = false;
+    this.netInfoUnsub ??= NetInfo.addEventListener(state => this.onNetwork(state));
+    void this.runRound();
   }
 
-  private attemptConnect(): void {
-    this.events.onStatus({ state: 'connecting', host: this.host });
+  /** Checks a connection that may have died while the phone slept. */
+  wake(): void {
+    if (this.closed) return;
+    if (!this.connected) {
+      // Do not cut short an attempt that is already under way.
+      if (this.reconnect) this.restart();
+      return;
+    }
+    const asked = Date.now();
+    const round = this.round;
+    this.pongWaiters.push(() => { });
+    this.sendFrame({ type: 'ping' });
+    setTimeout(() => {
+      if (round === this.round && this.lastInbound < asked) this.restart();
+    }, PROBE_TIMEOUT_MS);
+  }
 
-    const socket = new WebSocket(socketUrlFor(this.host, this.offer.port));
-    this.socket = socket;
+  /** Drops whatever is in flight and looks for the PC again now. */
+  private restart(): void {
+    this.dropSocket();
+    this.reconnectDelay = BASE_RECONNECT_MS;
+    void this.runRound();
+  }
 
-    socket.onopen = () => {
-      socket.send(JSON.stringify({
+  private onNetwork(state: NetInfoState): void {
+    if (!state.isConnected) return;
+    const details = state.details as { ssid?: string; ipAddress?: string } | null;
+    // Not only Wi-Fi: a phone that is itself the hotspot reports "cellular".
+    const id = `${state.type}:${details?.ssid ?? ''}:${details?.ipAddress ?? ''}`;
+    const previous = this.lastNetworkId;
+    this.lastNetworkId = id;
+    if (previous !== null && previous !== id) this.restart();
+  }
+
+  private async runRound(): Promise<void> {
+    if (this.reconnect) clearTimeout(this.reconnect);
+    this.reconnect = null;
+    const round = ++this.round;
+    const stale = () => this.closed || round !== this.round;
+
+    this.events.onStatus({ state: 'connecting', host: 'your network' });
+    const found = await discoverHosts(this.offer.deviceId, this.offer.port);
+    if (stale()) return;
+
+    const hosts = [...new Set([
+      ...found,
+      ...(this.lastHost ? [this.lastHost] : []),
+      ...this.reportedHosts,
+      ...candidateHosts(this.offer),
+    ])];
+    for (const host of hosts) {
+      this.events.onStatus({ state: 'connecting', host });
+      const opened = await this.tryHost(host);
+      if (stale() || opened) return;
+    }
+
+    this.events.onStatus({
+      state: 'error',
+      message: this.everConnected
+        ? `Lost the connection to ${this.offer.deviceName}. Retrying…`
+        : `Could not find ${this.offer.deviceName} on this network.`,
+      detail: 'Check that both devices are on the same Wi-Fi and ClipLink is running on the PC. '
+        + 'School and hotel Wi-Fi often blocks this; a phone hotspot works.',
+    });
+    this.reconnect = setTimeout(() => void this.runRound(), this.reconnectDelay);
+    this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_MS);
+  }
+
+  /** Resolves true once the handshake completes, false if this host is no good. */
+  private tryHost(host: string): Promise<boolean> {
+    return new Promise(resolve => {
+      const socket = new WebSocket(socketUrlFor(host, this.offer.port));
+      this.socket = socket;
+      let settled = false;
+      let ready = false;
+
+      const settle = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        ready = ok;
+        if (!ok) socket.close();
+        resolve(ok);
+      };
+      const timer = setTimeout(() => settle(false), CONNECT_TIMEOUT_MS);
+
+      socket.onopen = () => socket.send(JSON.stringify({
         type: 'hello',
         nonce: this.offer.nonce,
         deviceId: this.deviceId,
         deviceName: this.deviceName,
         publicKey: this.identity.publicKeyB64,
+        features: [FEATURE_CLIP_ACK],
       }));
-    };
 
-    socket.onmessage = event => this.handle(String(event.data));
+      socket.onmessage = event => {
+        if (this.socket !== socket) return;
+        this.lastInbound = Date.now();
+        this.missedPings = 0;
+        const frame = parseFrame(String(event.data));
+        if (!frame) return;
+        if (frame.type !== 'hello-ack') return this.handle(frame);
+        // The key from the QR code is what proves this is the paired PC and not
+        // something else that answered on its address.
+        if (frame.publicKey !== this.offer.publicKey) return settle(false);
+        settle(true);
+        this.onReady(host, frame);
+      };
 
-    socket.onerror = () => {
-      const tried = this.hosts.join(', ') || this.offer.host;
-      this.events.onStatus({
-        state: 'error',
-        message: this.everConnected
-          ? `Lost the connection to ${this.offer.deviceName}. Retrying…`
-          : `No answer from ${tried} on port ${this.offer.port}.`,
-        detail: this.everConnected
-          ? undefined
-          : 'Usually the network blocks device-to-device traffic (school / hotel Wi-Fi). Try a phone hotspot.',
-      });
-    };
-
-    socket.onclose = () => {
-      this.stopHeartbeat();
-      this.key = null;
-      // Cycle to next host candidate on first-connect failures.
-      if (!this.everConnected && this.hosts.length > 1) {
-        this.hostIndex = (this.hostIndex + 1) % this.hosts.length;
-      }
-      if (!this.closedByUs) this.scheduleReconnect();
-    };
-  }
-
-  /**
-   * Subscribe to network state changes. When the phone joins a new Wi-Fi
-   * network we:
-   *  1. Kill the dead socket immediately (no point waiting for timeout).
-   *  2. Reset the backoff so we retry right away rather than waiting 30s.
-   *  3. Re-build the host list in case the new network has a different subnet.
-   *  4. Fire an immediate reconnect attempt.
-   */
-  private subscribeToNetworkChanges(): void {
-    if (this.netInfoUnsub) return; // already subscribed
-
-    this.netInfoUnsub = NetInfo.addEventListener((state: NetInfoState) => {
-      // Only react to actual Wi-Fi connections (not going offline).
-      if (!state.isConnected || state.type !== 'wifi') return;
-
-      // Use the SSID or IP as a network identity to detect actual changes.
-      const networkId =
-        (state.details as any)?.ssid ??
-        (state.details as any)?.ipAddress ??
-        null;
-
-      if (networkId === null || networkId === this.lastNetworkId) return;
-
-      const wasConnected = this.lastNetworkId !== null;
-      this.lastNetworkId = networkId;
-
-      // Don't react on the very first observation (app startup).
-      if (!wasConnected) return;
-
-      // Network changed — reset and reconnect immediately.
-      this.resetForNetworkChange();
+      socket.onerror = () => settle(false);
+      socket.onclose = () => {
+        settle(false);
+        if (!ready || this.socket !== socket || this.closed) return;
+        this.restart();
+      };
     });
   }
 
-  private resetForNetworkChange(): void {
-    // Drop the current dead socket without triggering the normal
-    // scheduleReconnect path (we'll reconnect ourselves right below).
-    this.closedByUs = true;
-    this.stopHeartbeat();
-    if (this.reconnect) clearTimeout(this.reconnect);
-    this.socket?.close();
-    this.socket = null;
-
-    // Reset state for a fresh attempt.
-    this.closedByUs = false;
+  private onReady(host: string, frame: InboundFrame): void {
+    this.key = sessionKey(this.identity, this.offer.publicKey);
+    this.everConnected = true;
     this.reconnectDelay = BASE_RECONNECT_MS;
-    this.hostIndex = 0;
-    this.everConnected = false; // force full host scan on the new network
-
-    // Rebuild the host list (new network may have different subnet).
-    this.buildHostList();
-
-    // Short delay to let the network stack settle before connecting.
-    setTimeout(() => this.attemptConnect(), 500);
+    this.lastHost = host;
+    this.reportedHosts = frame.hosts ?? [];
+    this.pcAcksClips = frame.features?.includes(FEATURE_CLIP_ACK) ?? false;
+    this.startHeartbeat();
+    this.events.onHost(host);
+    this.events.onStatus({ state: 'connected', deviceName: frame.deviceName ?? 'Windows PC' });
+    for (const clip of [...this.outbox]) this.transmit(clip, true);
   }
 
-  private handle(raw: string): void {
-    let message: InboundFrame;
-    try { message = JSON.parse(raw); } catch { return; }
+  private dropSocket(): void {
+    this.round++;
+    this.stopHeartbeat();
+    this.key = null;
+    const socket = this.socket;
+    this.socket = null; // first, so its onclose is ignored
+    socket?.close();
+    this.releaseWaiters();
+  }
 
-    if (message.type === 'hello-ack' && message.publicKey) {
-      this.key = sessionKey(this.identity, message.publicKey);
-      this.everConnected = true;
-      this.reconnectDelay = BASE_RECONNECT_MS;
-      this.events.onStatus({ state: 'connected', deviceName: message.deviceName ?? 'Windows PC' });
-      this.startHeartbeat();
-      if (message.hosts && message.hosts.length > 0) {
-        this.buildHostList(message.hosts[0]);
-      }
+  private sendFrame(frame: object): boolean {
+    if (this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(frame));
+    return true;
+  }
+
+  private handle(message: InboundFrame): void {
+    if (message.type === 'ping') {
+      this.pongWaiters.shift()?.();
+      return;
+    }
+
+    if (message.type === 'clip-ack' && message.id) {
+      this.outbox = this.outbox.filter(c => c.id !== message.id);
+      this.events.onQueueChange(this.outbox.length);
       return;
     }
 
     if (message.type === 'error') {
-      this.closedByUs = true;
-      this.events.onStatus({ state: 'error', message: message.message ?? 'The PC refused the connection.' });
+      // Anything else is about one frame, not the pairing, so carry on.
+      const unpaired = ['nonce_expired', 'nonce_unknown', 'not_paired', 'version_unsupported'];
+      if (!unpaired.includes(message.code ?? '')) return;
+      this.closed = true;
+      this.dropSocket();
+      this.events.onStatus({
+        state: 'error',
+        message: 'Your PC no longer recognises this phone.',
+        detail: 'Tap Re-pair and scan a new code from ClipLink on your PC.',
+      });
       return;
     }
 
     if (message.type === 'clip' && this.key && message.payload) {
       if (message.origin === this.deviceId) return;
       const isImage = message.contentType?.startsWith('image/') ?? false;
-      if (isImage) {
-        const bytes = openBytes(this.key, message.payload);
-        if (bytes !== null) {
-          const b64 = btoa(String.fromCharCode(...bytes));
-          this.events.onImageClip(b64);
-        }
-      } else {
-        const text = open(this.key, message.payload);
-        if (text !== null) this.events.onClip(text);
+      const content = isImage ? openBytes(this.key, message.payload) : open(this.key, message.payload);
+      if (content === null) return;
+
+      if (message.id) {
+        // Confirmed even when it is a repeat: the PC missed the first one.
+        this.sendFrame({ type: 'clip-ack', id: message.id });
+        if (this.recentIds.includes(message.id)) return;
+        this.recentIds = [...this.recentIds, message.id].slice(-MAX_RECENT_IDS);
       }
+      const meta = { sentAt: message.sentAt ?? 0, replayed: message.replayed ?? false };
+      if (typeof content === 'string') this.events.onClip(content, meta);
+      else this.events.onImageClip(content, meta);
       return;
     }
 
@@ -283,73 +359,85 @@ export class SyncClient {
     }
   }
 
+  /** Queues text for the PC. True if it went out now, false if it is waiting. */
   send(text: string): boolean {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.key) return false;
-    this.socket.send(JSON.stringify({
-      type: 'clip',
-      id: `${this.deviceId}-${Date.now()}`,
-      origin: this.deviceId,
-      contentType: 'text/plain',
-      hash: hashHex(text),
-      sentAt: Math.floor(Date.now() / 1000),
-      payload: seal(this.key, text),
-    }));
-    return true;
+    return this.enqueue('text/plain', text);
   }
 
-  sendImage(pngBytes: Uint8Array): boolean {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.key) return false;
-    const hashBytes = Array.from(pngBytes).map(b => b.toString(16).padStart(2, '0')).join('');
-    this.socket.send(JSON.stringify({
-      type: 'clip',
-      id: `${this.deviceId}-${Date.now()}`,
-      origin: this.deviceId,
-      contentType: 'image/png',
-      hash: hashBytes.slice(0, 64),
-      sentAt: Math.floor(Date.now() / 1000),
-      payload: sealBytes(this.key, pngBytes),
-    }));
-    return true;
+  /** Same, for an image of at most MAX_IMAGE_PAYLOAD_BYTES. */
+  sendImage(bytes: Uint8Array): boolean {
+    return this.enqueue('image/png', bytes);
   }
 
-  /**
-   * Send a file to the PC.
-   * @param data     Raw file bytes
-   * @param fileName Original file name (e.g. "document.pdf")
-   * @param mimeType MIME type (e.g. "application/pdf")
-   * @returns transferId or null if not connected
-   */
-  sendFile(data: Uint8Array, fileName: string, mimeType: string): string | null {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN || !this.key) return null;
-
-    const CHUNK_SIZE = 256 * 1024; // 256 KB
-    const totalChunks = Math.ceil(data.length / CHUNK_SIZE);
-    const transferId = `${this.deviceId}-file-${Date.now()}`;
-
-    // Send file-start
-    this.socket.send(JSON.stringify({
-      type: 'file-start',
-      transferId,
-      fileName,
-      fileSize: data.length,
-      mimeType,
-      totalChunks,
-    }));
-
-    // Send each encrypted chunk
-    for (let i = 0; i < totalChunks; i++) {
-      const chunk = data.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-      const payload = sealBytes(this.key, chunk);
-      this.socket.send(JSON.stringify({
-        type: 'file-chunk',
-        transferId,
-        chunkIndex: i,
-        totalChunks,
-        payload,
-      }));
+  private enqueue(contentType: string, data: string | Uint8Array): boolean {
+    const clip: OutboxClip = {
+      id: `${this.deviceId}-${Date.now()}-${this.clipCounter++}`,
+      sentAt: Math.floor(Date.now() / 1000),
+      contentType,
+      data,
+    };
+    this.outbox.push(clip);
+    let bytes = this.outbox.reduce((sum, c) => sum + c.data.length, 0);
+    while (this.outbox.length > MAX_OUTBOX_CLIPS || (bytes > MAX_OUTBOX_BYTES && this.outbox.length > 1)) {
+      bytes -= this.outbox.shift()!.data.length;
     }
+    const sent = this.transmit(clip, false);
+    this.events.onQueueChange(this.outbox.length);
+    return sent;
+  }
 
-    return transferId;
+  private transmit(clip: OutboxClip, replayed: boolean): boolean {
+    if (!this.key) return false;
+    const sent = this.sendFrame({
+      type: 'clip',
+      id: clip.id,
+      origin: this.deviceId,
+      contentType: clip.contentType,
+      hash: hashHex(clip.data),
+      sentAt: clip.sentAt,
+      payload: typeof clip.data === 'string' ? seal(this.key, clip.data) : sealBytes(this.key, clip.data),
+      ...(replayed ? { replayed } : {}),
+    });
+    // An older PC never confirms, so handing it over is all we can wait for.
+    if (sent && !this.pcAcksClips) {
+      this.outbox = this.outbox.filter(c => c.id !== clip.id);
+      this.events.onQueueChange(this.outbox.length);
+    }
+    return sent;
+  }
+
+  /** Sends a file to the PC. False if the connection was not up to the end. */
+  async sendFile(data: Uint8Array, fileName: string, mimeType: string): Promise<boolean> {
+    const key = this.key;
+    if (!key || !this.connected) return false;
+
+    // At least one chunk, or an empty file would never complete on the PC.
+    const totalChunks = Math.max(1, Math.ceil(data.length / FILE_CHUNK_BYTES));
+    const transferId = `${this.deviceId}-file-${Date.now()}-${this.clipCounter++}`;
+    this.sendFrame({ type: 'file-start', transferId, fileName, fileSize: data.length, mimeType, totalChunks });
+
+    for (let i = 0; i < totalChunks; i++) {
+      const chunk = data.subarray(i * FILE_CHUNK_BYTES, (i + 1) * FILE_CHUNK_BYTES);
+      const sent = this.key === key
+        && this.sendFrame({ type: 'file-chunk', transferId, chunkIndex: i, totalChunks, payload: sealBytes(key, chunk) });
+      if (!sent) return false;
+      if ((i + 1) % CHUNKS_PER_BATCH === 0 || i === totalChunks - 1) await this.drained();
+    }
+    return this.key === key;
+  }
+
+  /** Resolves once the PC has read everything sent so far, or the socket drops. */
+  private drained(): Promise<void> {
+    return new Promise(resolve => {
+      this.pongWaiters.push(resolve);
+      if (!this.sendFrame({ type: 'ping' })) this.releaseWaiters();
+    });
+  }
+
+  private releaseWaiters(): void {
+    const waiters = this.pongWaiters;
+    this.pongWaiters = [];
+    waiters.forEach(release => release());
   }
 
   /** Send a file-ack back to the PC confirming we received a complete transfer. */
@@ -381,24 +469,24 @@ export class SyncClient {
   }
 
   close(): void {
-    this.closedByUs = true;
-    this.stopHeartbeat();
+    this.closed = true;
     if (this.reconnect) clearTimeout(this.reconnect);
-    if (this.netInfoUnsub) {
-      this.netInfoUnsub();
-      this.netInfoUnsub = null;
-    }
-    this.socket?.close();
-    this.socket = null;
+    this.netInfoUnsub?.();
+    this.netInfoUnsub = null;
+    this.dropSocket();
     this.events.onStatus({ state: 'idle' });
   }
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
+    this.missedPings = 0;
     this.heartbeat = setInterval(() => {
-      if (this.socket?.readyState === WebSocket.OPEN) {
-        this.socket.send(JSON.stringify({ type: 'ping' }));
-      }
+      // A dead Wi-Fi link leaves the socket looking open, so check for replies.
+      if (this.missedPings >= MAX_MISSED_PINGS) return this.restart();
+      this.missedPings++;
+      // Waited on like any other ping, or its echo would release drained() early.
+      this.pongWaiters.push(() => { });
+      this.sendFrame({ type: 'ping' });
     }, HEARTBEAT_INTERVAL_MS);
   }
 
@@ -406,14 +494,10 @@ export class SyncClient {
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = null;
   }
+}
 
-  private scheduleReconnect(): void {
-    if (this.reconnect) clearTimeout(this.reconnect);
-    this.reconnect = setTimeout(() => {
-      this.reconnectDelay = Math.min(this.reconnectDelay * 2, MAX_RECONNECT_MS);
-      this.attemptConnect();
-    }, this.reconnectDelay);
-  }
+function parseFrame(raw: string): InboundFrame | null {
+  try { return JSON.parse(raw); } catch { return null; }
 }
 
 export function newIdentity(): Identity {

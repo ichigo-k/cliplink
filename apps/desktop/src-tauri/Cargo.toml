@@ -61,3 +61,7 @@ local-ip-address = "0.6"
 
 # mDNS advertisement so paired phones can find this PC without a stored IP
 mdns-sd = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+# GetClipboardSequenceNumber: tells our own clipboard writes apart from the user's
+clipboard-win = "5"
